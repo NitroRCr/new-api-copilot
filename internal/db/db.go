@@ -1,0 +1,199 @@
+package db
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	DB *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
+	conn, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	conn.SetMaxOpenConns(1)
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	s := &Store{DB: conn}
+	if err := s.migrate(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.DB.Close()
+}
+
+func (s *Store) migrate() error {
+	schema := `
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS risk_cases (
+	user_id INTEGER PRIMARY KEY,
+	username TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL DEFAULT '',
+	normalized_email TEXT NOT NULL DEFAULT '',
+	github_id TEXT NOT NULL DEFAULT '',
+	user_created_at INTEGER NOT NULL DEFAULT 0,
+	quota_before INTEGER NOT NULL DEFAULT 0,
+	used_quota INTEGER NOT NULL DEFAULT 0,
+	request_count INTEGER NOT NULL DEFAULT 0,
+	phase INTEGER NOT NULL DEFAULT 1,
+	rule_score INTEGER NOT NULL DEFAULT 0,
+	risk_score INTEGER NOT NULL DEFAULT 0,
+	confidence REAL NOT NULL DEFAULT 0,
+	verdict TEXT NOT NULL DEFAULT 'pending',
+	status TEXT NOT NULL DEFAULT 'pending',
+	action_taken TEXT NOT NULL DEFAULT 'none',
+	dry_run INTEGER NOT NULL DEFAULT 1,
+	reasons_json TEXT NOT NULL DEFAULT '[]',
+	features_json TEXT NOT NULL DEFAULT '{}',
+	relations_json TEXT NOT NULL DEFAULT '{}',
+	llm_raw TEXT NOT NULL DEFAULT '',
+	whitelisted INTEGER NOT NULL DEFAULT 0,
+	reverted INTEGER NOT NULL DEFAULT 0,
+	evaluated_at INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_risk_cases_status ON risk_cases(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_risk_cases_verdict ON risk_cases(verdict, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS risk_feature_index (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL,
+	feature_type TEXT NOT NULL,
+	feature_value TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	UNIQUE(user_id, feature_type, feature_value)
+);
+CREATE INDEX IF NOT EXISTS idx_rfi_lookup ON risk_feature_index(feature_type, feature_value);
+
+CREATE TABLE IF NOT EXISTS github_user_cache (
+	github_id TEXT PRIMARY KEY,
+	login TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL DEFAULT '',
+	public_repos INTEGER NOT NULL DEFAULT 0,
+	followers INTEGER NOT NULL DEFAULT 0,
+	fetched_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channel_configs (
+	channel_id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	min_balance REAL NOT NULL DEFAULT -1,
+	min_hours REAL NOT NULL DEFAULT -1,
+	critical_balance REAL NOT NULL DEFAULT -1,
+	critical_hours REAL NOT NULL DEFAULT -1,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS channel_balance_snapshots (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel_id INTEGER NOT NULL,
+	channel_name TEXT NOT NULL DEFAULT '',
+	balance REAL NOT NULL,
+	checked_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cbs_channel_time ON channel_balance_snapshots(channel_id, checked_at DESC);
+
+CREATE TABLE IF NOT EXISTS monitor_snapshots (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	checked_at INTEGER NOT NULL,
+	gateway_ok INTEGER NOT NULL,
+	total_requests INTEGER NOT NULL,
+	failed_requests INTEGER NOT NULL,
+	fallback_requests INTEGER NOT NULL,
+	stalled_requests INTEGER NOT NULL,
+	error_rate REAL NOT NULL,
+	p95_frt_ms REAL NOT NULL,
+	cpu_percent REAL NOT NULL,
+	mem_percent REAL NOT NULL,
+	disk_percent REAL NOT NULL,
+	goroutines INTEGER NOT NULL,
+	detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ms_time ON monitor_snapshots(checked_at DESC);
+
+CREATE TABLE IF NOT EXISTS alerts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	category TEXT NOT NULL,
+	dedup_key TEXT NOT NULL,
+	severity TEXT NOT NULL,
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'open',
+	notified INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	resolved_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(dedup_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	actor TEXT NOT NULL,
+	action TEXT NOT NULL,
+	target TEXT NOT NULL,
+	detail TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+`
+	_, err := s.DB.Exec(schema)
+	return err
+}
+
+func (s *Store) GetSetting(key string, dst any) (bool, error) {
+	var raw string
+	err := s.DB.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal([]byte(raw), dst)
+}
+
+func (s *Store) SetSetting(key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.Exec(
+		`INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, string(raw), time.Now().Unix(),
+	)
+	return err
+}
+
+func (s *Store) RecordAudit(actor, action, target, detail string) {
+	_, _ = s.DB.Exec(
+		`INSERT INTO audit_events(actor, action, target, detail, created_at) VALUES(?, ?, ?, ?, ?)`,
+		actor, action, target, detail, time.Now().Unix(),
+	)
+}

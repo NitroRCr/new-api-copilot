@@ -1,0 +1,23 @@
+services:
+  copilot:
+    build: .
+    container_name: new-api-copilot
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      COPILOT_ADMIN_USER: ${COPILOT_ADMIN_USER:-admin}
+      COPILOT_ADMIN_PASSWORD: ${COPILOT_ADMIN_PASSWORD:?COPILOT_ADMIN_PASSWORD must be set}
+      COPILOT_SESSION_SECRET: ${COPILOT_SESSION_SECRET:-}
+      # 可选：首次启动时预填 new-api 连接，之后也可在 WebUI 中修改
+      NEW_API_BASE_URL: ${NEW_API_BASE_URL:-}
+      NEW_API_ADMIN_TOKEN: ${NEW_API_ADMIN_TOKEN:-}
+      NEW_API_ADMIN_USER_ID: ${NEW_API_ADMIN_USER_ID:-1}
+      # 可选：同机部署时设为 true 开启宿主机 CPU/内存/磁盘采集
+      COPILOT_HOST_MONITOR: ${COPILOT_HOST_MONITOR:-false}
+      COPILOT_HOST_DISK_PATH: ${COPILOT_HOST_DISK_PATH:-/}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/app/data
+      # 如果开启 COPILOT_HOST_MONITOR=true，可将宿主机根目录只读挂载到 /hostfs 并设置 COPILOT_HOST_DISK_PATH=/hostfs
+      # - /:/hostfs:ro

@@ -1,0 +1,427 @@
+package newapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"new-api-copilot/internal/settings"
+)
+
+const (
+	LogTypeTopup   = 1
+	LogTypeConsume = 2
+	LogTypeManage  = 3
+	LogTypeSystem  = 4
+	LogTypeError   = 5
+	LogTypeRefund  = 6
+	LogTypeLogin   = 7
+)
+
+type Client struct {
+	http *http.Client
+	sm   *settings.Manager
+}
+
+func NewClient(sm *settings.Manager) *Client {
+	return &Client{
+		http: &http.Client{Timeout: 20 * time.Second},
+		sm:   sm,
+	}
+}
+
+type apiEnvelope[T any] struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Data    T      `json:"data"`
+}
+
+type PageData[T any] struct {
+	Page     int `json:"page"`
+	PageSize int `json:"page_size"`
+	Total    int `json:"total"`
+	Items    []T `json:"items"`
+}
+
+type User struct {
+	ID           int    `json:"id"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"display_name"`
+	Role         int    `json:"role"`
+	Status       int    `json:"status"`
+	Email        string `json:"email"`
+	GitHubID     string `json:"github_id"`
+	Quota        int    `json:"quota"`
+	UsedQuota    int    `json:"used_quota"`
+	RequestCount int    `json:"request_count"`
+	Group        string `json:"group"`
+	InviterID    int    `json:"inviter_id"`
+	Remark       string `json:"remark"`
+	CreatedAt    int64  `json:"created_at"`
+	LastLoginAt  int64  `json:"last_login_at"`
+}
+
+type AuditLog struct {
+	ID         int    `json:"id"`
+	UserID     int    `json:"user_id"`
+	Username   string `json:"username"`
+	CreatedAt  int64  `json:"created_at"`
+	Category   string `json:"category"`
+	Action     string `json:"action"`
+	AuthMethod string `json:"auth_method"`
+	IP         string `json:"ip"`
+	UserAgent  string `json:"user_agent"`
+	Route      string `json:"route"`
+	Status     int    `json:"status"`
+	Success    bool   `json:"success"`
+	Content    string `json:"content"`
+}
+
+type UsageLog struct {
+	ID               int    `json:"id"`
+	UserID           int    `json:"user_id"`
+	CreatedAt        int64  `json:"created_at"`
+	Type             int    `json:"type"`
+	Content          string `json:"content"`
+	Username         string `json:"username"`
+	TokenName        string `json:"token_name"`
+	ModelName        string `json:"model_name"`
+	Quota            int    `json:"quota"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	UseTime          int    `json:"use_time"`
+	IsStream         bool   `json:"is_stream"`
+	ChannelID        int    `json:"channel"`
+	ChannelName      string `json:"channel_name"`
+	TokenID          int    `json:"token_id"`
+	Group            string `json:"group"`
+	IP               string `json:"ip"`
+	RequestID        string `json:"request_id"`
+	Other            string `json:"other"`
+}
+
+type TopUp struct {
+	ID              int     `json:"id"`
+	UserID          int     `json:"user_id"`
+	Amount          int64   `json:"amount"`
+	Money           float64 `json:"money"`
+	TradeNo         string  `json:"trade_no"`
+	PaymentMethod   string  `json:"payment_method"`
+	PaymentProvider string  `json:"payment_provider"`
+	CreateTime      int64   `json:"create_time"`
+	CompleteTime    int64   `json:"complete_time"`
+	Status          string  `json:"status"`
+}
+
+type Channel struct {
+	ID                 int     `json:"id"`
+	Type               int     `json:"type"`
+	Status             int     `json:"status"`
+	Name               string  `json:"name"`
+	Balance            float64 `json:"balance"`
+	BalanceUpdatedTime int64   `json:"balance_updated_time"`
+	UsedQuota          int64   `json:"used_quota"`
+	Group              string  `json:"group"`
+	ChannelInfo        struct {
+		IsMultiKey bool `json:"is_multi_key"`
+	} `json:"channel_info"`
+}
+
+type PerformanceStats struct {
+	MemoryStats struct {
+		Alloc        uint64 `json:"alloc"`
+		Sys          uint64 `json:"sys"`
+		NumGC        uint32 `json:"num_gc"`
+		NumGoroutine int    `json:"num_goroutine"`
+	} `json:"memory_stats"`
+	DiskSpaceInfo struct {
+		Total       uint64  `json:"total"`
+		Free        uint64  `json:"free"`
+		Used        uint64  `json:"used"`
+		UsedPercent float64 `json:"used_percent"`
+	} `json:"disk_space_info"`
+}
+
+type SystemInstance struct {
+	NodeName   string         `json:"node_name"`
+	Status     string         `json:"status"`
+	StartedAt  int64          `json:"started_at"`
+	LastSeenAt int64          `json:"last_seen_at"`
+	Info       map[string]any `json:"info"`
+}
+
+func (c *Client) Configured() bool {
+	cfg := c.sm.Get().NewAPI
+	return cfg.BaseURL != "" && cfg.AdminToken != ""
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) error {
+	cfg := c.sm.Get().NewAPI
+	if cfg.BaseURL == "" || cfg.AdminToken == "" {
+		return fmt.Errorf("new-api connection is not configured")
+	}
+
+	fullURL := strings.TrimRight(cfg.BaseURL, "/") + path
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
+	}
+
+	var reqBody io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+		reqBody = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	if cfg.AdminUserID > 0 {
+		req.Header.Set("New-Api-User", strconv.Itoa(cfg.AdminUserID))
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+	if out != nil {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return fmt.Errorf("decode new-api %s %s: %w", method, path, err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) PingStatus(ctx context.Context) error {
+	var env apiEnvelope[map[string]any]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/status", nil, nil, &env); err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("status check failed: %s", env.Message)
+	}
+	return nil
+}
+
+func (c *Client) ListUsers(ctx context.Context, page, pageSize int, sortBy, sortOrder string) (PageData[User], error) {
+	q := url.Values{}
+	q.Set("p", strconv.Itoa(page))
+	q.Set("page_size", strconv.Itoa(pageSize))
+	if sortBy != "" {
+		q.Set("sort_by", sortBy)
+	}
+	if sortOrder != "" {
+		q.Set("sort_order", sortOrder)
+	}
+	var env apiEnvelope[PageData[User]]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/user/", q, nil, &env); err != nil {
+		return PageData[User]{}, err
+	}
+	if !env.Success {
+		return PageData[User]{}, fmt.Errorf("list users: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) GetUser(ctx context.Context, id int) (User, error) {
+	var env apiEnvelope[User]
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/user/%d", id), nil, nil, &env); err != nil {
+		return User{}, err
+	}
+	if !env.Success {
+		return User{}, fmt.Errorf("get user %d: %s", id, env.Message)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) ListAuditLogs(ctx context.Context, username string, page, pageSize int) (PageData[AuditLog], error) {
+	q := url.Values{}
+	q.Set("p", strconv.Itoa(page))
+	q.Set("page_size", strconv.Itoa(pageSize))
+	if username != "" {
+		q.Set("username", username)
+	}
+	var env apiEnvelope[PageData[AuditLog]]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/audit", q, nil, &env); err != nil {
+		return PageData[AuditLog]{}, err
+	}
+	if !env.Success {
+		return PageData[AuditLog]{}, fmt.Errorf("list audit logs: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+type LogQuery struct {
+	Type           int
+	StartTimestamp int64
+	EndTimestamp   int64
+	Username       string
+	Page           int
+	PageSize       int
+}
+
+func (c *Client) ListLogs(ctx context.Context, lq LogQuery) (PageData[UsageLog], error) {
+	q := url.Values{}
+	if lq.Page <= 0 {
+		lq.Page = 1
+	}
+	if lq.PageSize <= 0 {
+		lq.PageSize = 100
+	}
+	q.Set("p", strconv.Itoa(lq.Page))
+	q.Set("page_size", strconv.Itoa(lq.PageSize))
+	if lq.Type > 0 {
+		q.Set("type", strconv.Itoa(lq.Type))
+	}
+	if lq.StartTimestamp > 0 {
+		q.Set("start_timestamp", strconv.FormatInt(lq.StartTimestamp, 10))
+	}
+	if lq.EndTimestamp > 0 {
+		q.Set("end_timestamp", strconv.FormatInt(lq.EndTimestamp, 10))
+	}
+	if lq.Username != "" {
+		q.Set("username", lq.Username)
+	}
+	var env apiEnvelope[PageData[UsageLog]]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/log/", q, nil, &env); err != nil {
+		return PageData[UsageLog]{}, err
+	}
+	if !env.Success {
+		return PageData[UsageLog]{}, fmt.Errorf("list logs: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) ListTopUps(ctx context.Context, page, pageSize int, keyword string) (PageData[TopUp], error) {
+	q := url.Values{}
+	q.Set("p", strconv.Itoa(page))
+	q.Set("page_size", strconv.Itoa(pageSize))
+	if keyword != "" {
+		q.Set("keyword", keyword)
+	}
+	var env apiEnvelope[PageData[TopUp]]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/user/topup", q, nil, &env); err != nil {
+		return PageData[TopUp]{}, err
+	}
+	if !env.Success {
+		return PageData[TopUp]{}, fmt.Errorf("list topups: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) AdjustUserQuota(ctx context.Context, userID int, mode string, value int) error {
+	payload := map[string]any{
+		"id":     userID,
+		"action": "add_quota",
+		"mode":   mode,
+		"value":  value,
+	}
+	var env apiEnvelope[any]
+	if err := c.doJSON(ctx, http.MethodPost, "/api/user/manage", nil, payload, &env); err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("adjust user %d quota: %s", userID, env.Message)
+	}
+	return nil
+}
+
+func (c *Client) UpdateUserRemark(ctx context.Context, user User, remark string) error {
+	if len(remark) > 250 {
+		remark = remark[:250]
+	}
+	payload := map[string]any{
+		"id":           user.ID,
+		"username":     user.Username,
+		"display_name": user.DisplayName,
+		"email":        user.Email,
+		"group":        user.Group,
+		"remark":       remark,
+	}
+	var env apiEnvelope[any]
+	if err := c.doJSON(ctx, http.MethodPut, "/api/user/", nil, payload, &env); err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("update user %d remark: %s", user.ID, env.Message)
+	}
+	return nil
+}
+
+func (c *Client) ListChannels(ctx context.Context, page, pageSize int) (PageData[Channel], error) {
+	q := url.Values{}
+	q.Set("p", strconv.Itoa(page))
+	q.Set("page_size", strconv.Itoa(pageSize))
+	q.Set("status", "enabled")
+	var env apiEnvelope[PageData[Channel]]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/channel/", q, nil, &env); err != nil {
+		return PageData[Channel]{}, err
+	}
+	if !env.Success {
+		return PageData[Channel]{}, fmt.Errorf("list channels: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+type BalanceUpdateResult struct {
+	Success     bool    `json:"success"`
+	Message     string  `json:"message"`
+	Balance     float64 `json:"balance"`
+	RawResponse string  `json:"raw_response"`
+}
+
+func (c *Client) UpdateChannelBalance(ctx context.Context, channelID int) (BalanceUpdateResult, error) {
+	var res BalanceUpdateResult
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/channel/update_balance/%d", channelID), nil, nil, &res); err != nil {
+		return res, err
+	}
+	if !res.Success {
+		return res, fmt.Errorf("update channel %d balance: %s", channelID, res.Message)
+	}
+	return res, nil
+}
+
+func (c *Client) GetPerformanceStats(ctx context.Context) (PerformanceStats, error) {
+	var env apiEnvelope[PerformanceStats]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/performance/stats", nil, nil, &env); err != nil {
+		return PerformanceStats{}, err
+	}
+	if !env.Success {
+		return PerformanceStats{}, fmt.Errorf("get performance stats: %s", env.Message)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) ListSystemInstances(ctx context.Context) ([]SystemInstance, error) {
+	var env apiEnvelope[[]SystemInstance]
+	if err := c.doJSON(ctx, http.MethodGet, "/api/system-info/instances", nil, nil, &env); err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("list system instances: %s", env.Message)
+	}
+	return env.Data, nil
+}

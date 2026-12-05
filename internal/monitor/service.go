@@ -1,0 +1,461 @@
+package monitor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/mem"
+
+	"new-api-copilot/internal/db"
+	"new-api-copilot/internal/llm"
+	"new-api-copilot/internal/newapi"
+	"new-api-copilot/internal/notify"
+	"new-api-copilot/internal/settings"
+)
+
+type Service struct {
+	store  *db.Store
+	sm     *settings.Manager
+	api    *newapi.Client
+	llm    *llm.Client
+	notify *notify.Service
+}
+
+func NewService(store *db.Store, sm *settings.Manager, api *newapi.Client, llmClient *llm.Client, notifier *notify.Service) *Service {
+	return &Service{store: store, sm: sm, api: api, llm: llmClient, notify: notifier}
+}
+
+type ModelStat struct {
+	Model    string  `json:"model"`
+	Total    int     `json:"total"`
+	Failed   int     `json:"failed"`
+	Fallback int     `json:"fallback"`
+	Stalled  int     `json:"stalled"`
+	ErrRate  float64 `json:"error_rate"`
+}
+
+type SnapshotDetail struct {
+	Models       []ModelStat             `json:"models"`
+	SampleErrors []string                `json:"sample_errors"`
+	Instances    []newapi.SystemInstance `json:"instances,omitempty"`
+	HostSource   string                  `json:"host_source"` // host | new_api | none
+}
+
+type Snapshot struct {
+	ID               int64          `json:"id"`
+	CheckedAt        int64          `json:"checked_at"`
+	GatewayOK        bool           `json:"gateway_ok"`
+	TotalRequests    int            `json:"total_requests"`
+	FailedRequests   int            `json:"failed_requests"`
+	FallbackRequests int            `json:"fallback_requests"`
+	StalledRequests  int            `json:"stalled_requests"`
+	ErrorRate        float64        `json:"error_rate"`
+	P95FRTMs         float64        `json:"p95_frt_ms"`
+	CPUPercent       float64        `json:"cpu_percent"`
+	MemPercent       float64        `json:"mem_percent"`
+	DiskPercent      float64        `json:"disk_percent"`
+	Goroutines       int            `json:"goroutines"`
+	Detail           SnapshotDetail `json:"detail"`
+}
+
+type logOther struct {
+	FRT          float64 `json:"frt"`
+	AdminInfo    struct {
+		UseChannel []any `json:"use_channel"`
+	} `json:"admin_info"`
+	StreamStatus *struct {
+		Status         string `json:"status"`
+		EndReason      string `json:"end_reason"`
+		ResponseStatus string `json:"response_status"`
+		EndError       string `json:"end_error"`
+	} `json:"stream_status"`
+}
+
+func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
+	cfg := s.sm.Get().Monitor
+	if !cfg.Enabled {
+		return nil, nil
+	}
+
+	now := time.Now().Unix()
+	snap := &Snapshot{CheckedAt: now}
+
+	// 1. Hardware metrics (optional host collector first, independent of new-api liveness).
+	s.collectHardware(ctx, cfg, snap)
+
+	if !s.api.Configured() {
+		return snap, s.saveSnapshot(snap)
+	}
+
+	// 2. Gateway liveness probe.
+	if err := s.api.PingStatus(ctx); err != nil {
+		snap.GatewayOK = false
+		snap.Detail.SampleErrors = append(snap.Detail.SampleErrors, "gateway ping failed: "+err.Error())
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "monitor",
+			DedupKey: "gateway_down",
+			Severity: "critical",
+			Title:    "new-api 网关不可达",
+			Body:     fmt.Sprintf("探测 /api/status 失败：%v\n宿主机状态：CPU %.1f%% | 内存 %.1f%% | 磁盘 %.1f%%", err, snap.CPUPercent, snap.MemPercent, snap.DiskPercent),
+		})
+		return snap, s.saveSnapshot(snap)
+	}
+	snap.GatewayOK = true
+
+	// 3. Supplement with new-api performance stats & cluster instances.
+	if stats, err := s.api.GetPerformanceStats(ctx); err == nil {
+		snap.Goroutines = stats.MemoryStats.NumGoroutine
+		if snap.Detail.HostSource == "none" && stats.DiskSpaceInfo.UsedPercent > 0 {
+			snap.DiskPercent = round1(stats.DiskSpaceInfo.UsedPercent)
+			snap.Detail.HostSource = "new_api"
+		}
+	}
+	if instances, err := s.api.ListSystemInstances(ctx); err == nil {
+		snap.Detail.Instances = instances
+	}
+
+	// 4. Analyze recent user-facing request outcomes.
+	windowSec := int64(cfg.WindowSec)
+	if windowSec <= 0 {
+		windowSec = 300
+	}
+	startTs := now - windowSec
+
+	consumeLogs, err := s.api.ListLogs(ctx, newapi.LogQuery{
+		Type:           newapi.LogTypeConsume,
+		StartTimestamp: startTs,
+		EndTimestamp:   now,
+		Page:           1,
+		PageSize:       200,
+	})
+	if err != nil {
+		return snap, err
+	}
+	errorLogs, err := s.api.ListLogs(ctx, newapi.LogQuery{
+		Type:           newapi.LogTypeError,
+		StartTimestamp: startTs,
+		EndTimestamp:   now,
+		Page:           1,
+		PageSize:       200,
+	})
+	if err != nil {
+		return snap, err
+	}
+
+	s.analyzeLogs(consumeLogs.Items, errorLogs.Items, cfg, snap)
+	s.evaluateAlerts(ctx, cfg, snap)
+
+	return snap, s.saveSnapshot(snap)
+}
+
+func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) {
+	snap.Detail.HostSource = "none"
+	if !cfg.HostMonitorEnabled {
+		return
+	}
+	snap.Detail.HostSource = "host"
+	if pcts, err := cpu.PercentWithContext(ctx, 200*time.Millisecond, false); err == nil && len(pcts) > 0 {
+		snap.CPUPercent = round1(pcts[0])
+	}
+	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil {
+		snap.MemPercent = round1(vm.UsedPercent)
+	}
+	diskPath := cfg.HostDiskPath
+	if diskPath == "" {
+		diskPath = "/"
+	}
+	if du, err := disk.UsageWithContext(ctx, diskPath); err == nil {
+		snap.DiskPercent = round1(du.UsedPercent)
+	}
+}
+
+func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.MonitorSettings, snap *Snapshot) {
+	type reqOutcome struct {
+		model    string
+		failed   bool
+		fallback bool
+		stalled  bool
+		frtMs    float64
+		errText  string
+	}
+
+	byReq := make(map[string]*reqOutcome, len(consume)+len(errs))
+	keyOf := func(l newapi.UsageLog, prefix string) string {
+		if l.RequestID != "" {
+			return l.RequestID
+		}
+		return fmt.Sprintf("%s-%d", prefix, l.ID)
+	}
+
+	for _, l := range consume {
+		k := keyOf(l, "c")
+		out := &reqOutcome{model: l.ModelName}
+		var other logOther
+		if l.Other != "" {
+			_ = json.Unmarshal([]byte(l.Other), &other)
+		}
+		if other.FRT > 0 {
+			out.frtMs = other.FRT
+		}
+		if len(other.AdminInfo.UseChannel) > 1 {
+			out.fallback = true
+		}
+
+		// User-facing stream failure classification.
+		if other.StreamStatus != nil && other.StreamStatus.Status == "error" {
+			reason := other.StreamStatus.EndReason
+			switch reason {
+			case "timeout", "scanner_error", "eof", "panic", "ping_fail":
+				out.failed = true
+				out.stalled = reason == "timeout"
+				out.errText = fmt.Sprintf("[%s] stream %s: %s", l.ModelName, reason, other.StreamStatus.EndError)
+			case "client_gone":
+				// Distinguish stall-induced client_gone from normal user "Stop" button.
+				if l.CompletionTokens == 0 && l.UseTime >= cfg.ClientGoneStallSec {
+					out.failed = true
+					out.stalled = true
+					out.errText = fmt.Sprintf("[%s] client_gone after %ds with 0 completion tokens", l.ModelName, l.UseTime)
+				}
+			default:
+				if other.StreamStatus.ResponseStatus == "failed" {
+					out.failed = true
+					out.errText = fmt.Sprintf("[%s] response failed: %s", l.ModelName, other.StreamStatus.EndError)
+				}
+			}
+		}
+		byReq[k] = out
+	}
+
+	for _, l := range errs {
+		if isIgnorableClientError(l.Content) {
+			continue
+		}
+		k := keyOf(l, "e")
+		// If a consume record already exists for the same request_id and succeeded, fallback saved it.
+		if existing, ok := byReq[k]; ok && !existing.failed {
+			existing.fallback = true
+			continue
+		}
+		byReq[k] = &reqOutcome{
+			model:   l.ModelName,
+			failed:  true,
+			errText: fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160)),
+		}
+	}
+
+	modelMap := make(map[string]*ModelStat)
+	var frts []float64
+	var sampleErrs []string
+
+	for _, r := range byReq {
+		snap.TotalRequests++
+		if r.failed {
+			snap.FailedRequests++
+			if len(sampleErrs) < 10 && r.errText != "" {
+				sampleErrs = append(sampleErrs, r.errText)
+			}
+		}
+		if r.fallback {
+			snap.FallbackRequests++
+		}
+		if r.stalled {
+			snap.StalledRequests++
+		}
+		if r.frtMs > 0 {
+			frts = append(frts, r.frtMs)
+		}
+
+		mName := r.model
+		if mName == "" {
+			mName = "(unknown)"
+		}
+		ms, ok := modelMap[mName]
+		if !ok {
+			ms = &ModelStat{Model: mName}
+			modelMap[mName] = ms
+		}
+		ms.Total++
+		if r.failed {
+			ms.Failed++
+		}
+		if r.fallback {
+			ms.Fallback++
+		}
+		if r.stalled {
+			ms.Stalled++
+		}
+	}
+
+	if snap.TotalRequests > 0 {
+		snap.ErrorRate = math.Round(float64(snap.FailedRequests)/float64(snap.TotalRequests)*10000) / 10000
+	}
+	snap.P95FRTMs = percentile(frts, 0.95)
+	snap.Detail.SampleErrors = sampleErrs
+
+	models := make([]ModelStat, 0, len(modelMap))
+	for _, ms := range modelMap {
+		if ms.Total > 0 {
+			ms.ErrRate = math.Round(float64(ms.Failed)/float64(ms.Total)*10000) / 10000
+		}
+		models = append(models, *ms)
+	}
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].Failed != models[j].Failed {
+			return models[i].Failed > models[j].Failed
+		}
+		return models[i].Total > models[j].Total
+	})
+	snap.Detail.Models = models
+}
+
+func (s *Service) evaluateAlerts(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) {
+	// Global error rate alert.
+	if snap.TotalRequests >= cfg.MinRequests && snap.ErrorRate >= cfg.ErrorRateThreshold {
+		body := fmt.Sprintf(
+			"近 %d 秒内共 %d 次请求，最终失败 %d 次（失败率 %.1f%%），卡死/超时 %d 次，Fallback 成功 %d 次，P95 首字延迟 %.0fms。\n\n代表性错误：\n- %s",
+			cfg.WindowSec, snap.TotalRequests, snap.FailedRequests, snap.ErrorRate*100,
+			snap.StalledRequests, snap.FallbackRequests, snap.P95FRTMs,
+			strings.Join(snap.Detail.SampleErrors, "\n- "),
+		)
+		if cfg.LLMSummaryEnabled && s.llm.Configured() && len(snap.Detail.SampleErrors) > 0 {
+			if summary, err := s.llm.Complete(ctx,
+				"你是 AI 网关运维助手。请根据以下失败样本，用 2-3 句中文总结最可能的故障根因和建议排查方向。",
+				strings.Join(snap.Detail.SampleErrors, "\n"), false); err == nil && summary != "" {
+				body += "\n\n[LLM 根因摘要]\n" + summary
+			}
+		}
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "monitor",
+			DedupKey: "global_error_rate",
+			Severity: "critical",
+			Title:    fmt.Sprintf("网关全局失败率异常 (%.1f%%)", snap.ErrorRate*100),
+			Body:     body,
+		})
+	}
+
+	// Per-model error rate alert.
+	for _, m := range snap.Detail.Models {
+		if m.Total >= cfg.ModelMinRequests && m.ErrRate >= cfg.ModelErrorRateThresh {
+			_, _, _ = s.notify.Emit(notify.AlertInput{
+				Category: "monitor",
+				DedupKey: "model_error:" + m.Model,
+				Severity: "warning",
+				Title:    fmt.Sprintf("模型 %s 失败率异常 (%.1f%%)", m.Model, m.ErrRate*100),
+				Body:     fmt.Sprintf("近 %d 秒内模型 %s 请求 %d 次，失败 %d 次，卡死 %d 次。", cfg.WindowSec, m.Model, m.Total, m.Failed, m.Stalled),
+			})
+		}
+	}
+
+	// P95 latency alert.
+	if cfg.P95FRTThresholdMs > 0 && snap.TotalRequests >= cfg.MinRequests && snap.P95FRTMs >= cfg.P95FRTThresholdMs {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "monitor",
+			DedupKey: "high_p95_frt",
+			Severity: "warning",
+			Title:    fmt.Sprintf("首字延迟 P95 过高 (%.0fms)", snap.P95FRTMs),
+			Body:     fmt.Sprintf("当前 P95 首字延迟 %.0fms，已超过阈值 %.0fms。", snap.P95FRTMs, cfg.P95FRTThresholdMs),
+		})
+	}
+
+	// Hardware resource alerts.
+	if cfg.CPUThreshold > 0 && snap.CPUPercent >= cfg.CPUThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_cpu",
+			Severity: "warning",
+			Title:    fmt.Sprintf("宿主机 CPU 使用率过高 (%.1f%%)", snap.CPUPercent),
+			Body:     fmt.Sprintf("当前 CPU %.1f%%，阈值 %.1f%%。", snap.CPUPercent, cfg.CPUThreshold),
+		})
+	}
+	if cfg.MemoryThreshold > 0 && snap.MemPercent >= cfg.MemoryThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_mem",
+			Severity: "critical",
+			Title:    fmt.Sprintf("宿主机内存使用率过高 (%.1f%%)", snap.MemPercent),
+			Body:     fmt.Sprintf("当前内存 %.1f%%，阈值 %.1f%%。", snap.MemPercent, cfg.MemoryThreshold),
+		})
+	}
+	if cfg.DiskThreshold > 0 && snap.DiskPercent >= cfg.DiskThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_disk",
+			Severity: "critical",
+			Title:    fmt.Sprintf("磁盘使用率过高 (%.1f%%)", snap.DiskPercent),
+			Body:     fmt.Sprintf("当前磁盘 %.1f%%，阈值 %.1f%%。", snap.DiskPercent, cfg.DiskThreshold),
+		})
+	}
+}
+
+func (s *Service) saveSnapshot(snap *Snapshot) error {
+	detailJSON, _ := json.Marshal(snap.Detail)
+	gw := 0
+	if snap.GatewayOK {
+		gw = 1
+	}
+	res, err := s.store.DB.Exec(`
+		INSERT INTO monitor_snapshots(
+			checked_at, gateway_ok, total_requests, failed_requests, fallback_requests,
+			stalled_requests, error_rate, p95_frt_ms, cpu_percent, mem_percent,
+			disk_percent, goroutines, detail_json
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snap.CheckedAt, gw, snap.TotalRequests, snap.FailedRequests, snap.FallbackRequests,
+		snap.StalledRequests, snap.ErrorRate, snap.P95FRTMs, snap.CPUPercent, snap.MemPercent,
+		snap.DiskPercent, snap.Goroutines, string(detailJSON),
+	)
+	if err != nil {
+		return err
+	}
+	snap.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func isIgnorableClientError(content string) bool {
+	low := strings.ToLower(content)
+	for _, kw := range []string{
+		"insufficient_user_quota",
+		"invalid_api_key",
+		"invalid token",
+		"model_not_found",
+		"context_length_exceeded",
+		"rate_limit_exceeded",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func percentile(vals []float64, p float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	sort.Float64s(vals)
+	idx := int(math.Ceil(p*float64(len(vals)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(vals) {
+		idx = len(vals) - 1
+	}
+	return math.Round(vals[idx]*10) / 10
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}

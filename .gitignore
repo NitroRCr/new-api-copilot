@@ -1,0 +1,9 @@
+data/
+.env
+web/node_modules/
+web/dist/
+copilot
+copilot.exe
+*.db
+*.db-wal
+*.db-shm

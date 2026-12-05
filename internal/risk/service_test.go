@@ -215,25 +215,17 @@ func TestManualActionProtectionsAndAdditiveRevert(t *testing.T) {
 	}
 }
 
-// Regression test: topup pagination truncation must fail closed (never allow zeroing when history is incomplete).
-func TestPaidUserCheckFailsClosedWhenTopupHistoryTruncated(t *testing.T) {
+// Regression test: quota + used_quota > initial_gift_quota + epsilon must block even if username changed and no topup log matched.
+func TestPaidUserProtectedByQuotaCeiling(t *testing.T) {
 	svc, _, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/user/55":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"success": true,
 				"data": map[string]any{
-					"id": 55, "username": "u55", "role": 1, "quota": 250000, "used_quota": 0,
+					// InitialGiftQuota is 250000 ($0.5); total 300000 ($0.6) exceeds gift + epsilon
+					"id": 55, "username": "renamed_u55", "role": 1, "quota": 200000, "used_quota": 100000,
 				},
-			})
-		case r.URL.Path == "/api/user/topup":
-			items := make([]map[string]any, 100)
-			for i := range items {
-				items[i] = map[string]any{"id": i + 1, "user_id": 9999, "status": "success"}
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"success": true,
-				"data":    map[string]any{"page": 1, "page_size": 100, "total": 5000, "items": items},
 			})
 		default:
 			http.NotFound(w, r)
@@ -241,7 +233,7 @@ func TestPaidUserCheckFailsClosedWhenTopupHistoryTruncated(t *testing.T) {
 	})
 
 	_, ok, reason := svc.checkHardGuardrails(context.Background(), svc.api.Pin(), 55)
-	if ok || reason != "topup_check_failed:topup_history_truncated" {
-		t.Fatalf("expected fail-closed truncation block, got ok=%v reason=%q", ok, reason)
+	if ok || reason != "quota_exceeds_gift" {
+		t.Fatalf("expected quota_exceeds_gift block, got ok=%v reason=%q", ok, reason)
 	}
 }

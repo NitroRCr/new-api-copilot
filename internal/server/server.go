@@ -671,14 +671,10 @@ func (s *Server) handleTestNewAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	// Probe optional/job-required capabilities so operators see missing scopes immediately.
 	caps := map[string]bool{
-		"billing_read": false,
 		"log_read":     false,
 		"audit_read":   false,
 		"channel_read": false,
 		"ops_read":     false, // Requires Root role + ops:read in new-api
-	}
-	if _, err := client.ListTopUps(r.Context(), 1, 1, ""); err == nil {
-		caps["billing_read"] = true
 	}
 	if _, err := client.ListLogs(r.Context(), newapi.LogQuery{Page: 1, PageSize: 1}); err == nil {
 		caps["log_read"] = true

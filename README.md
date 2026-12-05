@@ -8,7 +8,7 @@
    - 两阶段增量扫描：新注册用户准入扫描 + 首次产生请求后补充 API Key / 模型特征复检。
    - 程序化特征与图关联：Gmail 去点/去 `+alias` 归一化、临时邮箱域名识别、随机乱码用户名/Token 识别、GitHub API 精确注册时间/仓库数查询（带本地缓存）、同 IP / `/24` 网段 / 同归一化邮箱 / 同 UA 历史滥用关联。
    - LLM 结构化研判：规则分超阈值才调用独立 OpenAI 兼容 LLM 综合裁决。
-   - 硬性安全护栏：绝不操作已充值用户（校验 `topup` 记录 + `LogTypeTopup` 日志 + 额度上限）、绝不操作管理员或白名单用户、10 分钟熔断上限、支持 **Dry-Run 观察模式** 与 **一键回滚+加白**。
+   - 硬性安全护栏：绝不操作已充值用户（`quota + used_quota <= 初始赠送 + ε` 额度上限 + 单用户 `LogTypeTopup` 日志校验）、绝不操作管理员或白名单用户、10 分钟熔断上限、支持 **Dry-Run 观察模式** 与 **一键回滚+加白**。
    - 自动化处置：通过 `POST /api/user/manage` (`action: "add_quota", mode: "override", value: 0`) 清零余额（无需二次安全验证），并可选写入用户 `remark` 备注。
 
 2. **异常监测与提醒**
@@ -24,7 +24,7 @@
 ## 快速开始（Docker Compose）
 
 1. 在 new-api 后台为管理员账号创建一个 Access Token，建议授予以下 scope：
-   `user:read`, `user:write`, `billing:read`, `log:read`, `audit:read`, `ops:read`, `channel:read`, `channel:operate`
+   `user:read`, `user:write`, `log:read`, `audit:read`, `channel:read`, `channel:operate`（如需读取 new-api 性能/节点接口，需 Root 账号额外授予 `ops:read`）
 2. 复制环境变量并修改密码：
    ```bash
    cp .env.example .env

@@ -348,6 +348,10 @@ Respond ONLY with valid JSON:
 }
 
 // checkHardGuardrails enforces non-negotiable, fail-closed programmatic safety boundaries.
+// It uses O(1) per-user checks instead of scanning global top-up orders:
+//  1. Fresh user fetch: role, deleted, quota > 0
+//  2. Quota ceiling: (quota + used_quota) <= initial_gift_quota + epsilon (catches any recharge/redemption/admin top-up even if username changed)
+//  3. Per-user LogTypeTopup query: catches online payments, redemptions, subscriptions, and admin quota additions (including zero-quota payment logs)
 func (s *Service) checkHardGuardrails(ctx context.Context, api *newapi.Client, userID int) (newapi.User, bool, string) {
 	// Always re-fetch fresh user right before taking action to narrow race window with recent top-ups.
 	u, err := api.GetUser(ctx, userID)
@@ -364,27 +368,24 @@ func (s *Service) checkHardGuardrails(ctx context.Context, api *newapi.Client, u
 		return u, false, "already_zero_quota"
 	}
 
+	// Hard quota ceiling: gift + tiny rounding epsilon (1% or 1000 quota, whichever is larger).
+	// Any real top-up, redemption code, or aff transfer raises (quota + used_quota) above this ceiling
+	// regardless of whether the user renamed their username.
 	cfg := s.sm.Get().Risk
-	if cfg.InitialGiftQuota > 0 && u.Quota+u.UsedQuota > int(float64(cfg.InitialGiftQuota)*1.2) {
-		return u, false, "quota_exceeds_gift"
+	if cfg.InitialGiftQuota > 0 {
+		eps := max(cfg.InitialGiftQuota/100, 1000)
+		if u.Quota+u.UsedQuota > cfg.InitialGiftQuota+eps {
+			return u, false, "quota_exceeds_gift"
+		}
 	}
 
-	// 1. Scan full platform topups by user_id (new-api's keyword param searches trade_no, not user_id).
-	// Paginate completely up to a bounded cap; if truncated or errored, fail closed.
-	hasPaid, err := s.userHasTopUpRecord(ctx, api, u.ID)
-	if err != nil {
-		return u, false, "topup_check_failed:" + err.Error()
-	}
-	if hasPaid {
-		return u, false, "has_topup_record"
-	}
-
-	// 2. Check ALL LogTypeTopup logs for this user (payment callbacks in new-api write Quota=0,
-	// so any non-copilot topup log is treated as paid/credited).
+	// Query per-user LogTypeTopup logs directly (O(1) single-user query; covers online payments,
+	// redemption codes, subscription purchases, and admin quota adjustments).
+	// Note: new-api records online payment logs with Quota=0, so any non-copilot LogTypeTopup blocks action.
 	topupLogs, truncated, err := api.ListLogsBounded(ctx, newapi.LogQuery{
 		Type:     newapi.LogTypeTopup,
 		Username: u.Username,
-	}, 5)
+	}, 2)
 	if err != nil || truncated {
 		return u, false, "topup_log_check_failed"
 	}
@@ -399,28 +400,6 @@ func (s *Service) checkHardGuardrails(ctx context.Context, api *newapi.Client, u
 	}
 
 	return u, true, ""
-}
-
-// userHasTopUpRecord paginates /api/user/topup without keyword (since new-api keyword only matches trade_no)
-// and fails closed if the topup table exceeds the safe pagination cap (20 pages = 2000 rows).
-func (s *Service) userHasTopUpRecord(ctx context.Context, api *newapi.Client, userID int) (bool, error) {
-	const maxTopUpPages = 20
-	for p := 1; p <= maxTopUpPages; p++ {
-		page, err := api.ListTopUps(ctx, p, newapi.MaxPageSize, "")
-		if err != nil {
-			return true, err
-		}
-		for _, t := range page.Items {
-			if t.UserID == userID && (t.Status == "success" || t.CompleteTime > 0) {
-				return true, nil
-			}
-		}
-		if len(page.Items) < newapi.MaxPageSize || p*newapi.MaxPageSize >= page.Total {
-			return false, nil
-		}
-	}
-	// Truncated: cannot prove the user never paid -> fail closed.
-	return true, fmt.Errorf("topup_history_truncated")
 }
 
 func isZeroQuotaSelfLog(content string) bool {

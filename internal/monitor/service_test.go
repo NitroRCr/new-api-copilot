@@ -1,8 +1,11 @@
 package monitor
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
+	"new-api-copilot/internal/db"
 	"new-api-copilot/internal/newapi"
 	"new-api-copilot/internal/settings"
 )
@@ -53,5 +56,66 @@ func TestAnalyzeLogsOutcomeClassification(t *testing.T) {
 	}
 	if snap.P95FRTMs != 12000 {
 		t.Fatalf("expected P95 FRT 12000ms preserved, got %v", snap.P95FRTMs)
+	}
+}
+
+func TestIncrementalSliceAndSlidingWindowAggregate(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "mon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc := &Service{store: store}
+	now := time.Now().Unix()
+
+	// Empty DB: first slice covers intervalSec (60s) rather than full windowSec (300s).
+	if got := svc.nextSliceStart(now, 60, 300); got != now-59 {
+		t.Fatalf("first slice start = %d, want %d", got, now-59)
+	}
+
+	// Save two 60s slices inside a 300s window.
+	if err := svc.saveSnapshot(&Snapshot{
+		CheckedAt:      now - 60,
+		GatewayOK:      true,
+		TotalRequests:  100,
+		FailedRequests: 5,
+		P95FRTMs:       800,
+		Detail: SnapshotDetail{
+			Models: []ModelStat{{Model: "gpt-4o", Total: 100, Failed: 5}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.saveSnapshot(&Snapshot{
+		CheckedAt:      now,
+		GatewayOK:      true,
+		TotalRequests:  100,
+		FailedRequests: 35,
+		P95FRTMs:       2200,
+		Detail: SnapshotDetail{
+			Models: []ModelStat{{Model: "gpt-4o", Total: 100, Failed: 35}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next slice should start contiguously at lastChecked+1.
+	if got := svc.nextSliceStart(now+60, 60, 300); got != now+1 {
+		t.Fatalf("contiguous slice start = %d, want %d", got, now+1)
+	}
+
+	agg, degraded := svc.aggregateWindow(now-300, now)
+	if degraded {
+		t.Fatal("expected non-degraded aggregate")
+	}
+	if agg.TotalRequests != 200 || agg.FailedRequests != 40 || agg.ErrorRate != 0.2 {
+		t.Fatalf("unexpected aggregate: total=%d failed=%d rate=%v", agg.TotalRequests, agg.FailedRequests, agg.ErrorRate)
+	}
+	if agg.P95FRTMs != 2200 {
+		t.Fatalf("expected max P95 2200, got %v", agg.P95FRTMs)
+	}
+	if len(agg.Detail.Models) != 1 || agg.Detail.Models[0].Total != 200 || agg.Detail.Models[0].Failed != 40 {
+		t.Fatalf("unexpected model aggregate: %+v", agg.Detail.Models)
 	}
 }

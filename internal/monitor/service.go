@@ -134,12 +134,20 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 	// Always evaluate hardware alerts regardless of log-fetch status.
 	s.evaluateHardwareAlerts(cfg, snap, hostHasCPU, hostHasMem, hostHasDisk)
 
-	// 4. Fetch bounded complete windows for consume & error logs.
+	// 4. Incremental slice fetch: pull only logs since last successful check (bounded to 60..WindowSec),
+	// then aggregate recent slices locally across WindowSec so high-RPM gateways stay within 1-2 pages per poll.
 	windowSec := int64(cfg.WindowSec)
 	if windowSec <= 0 {
 		windowSec = 300
 	}
-	startTs := now - windowSec
+	intervalSec := int64(cfg.IntervalSec)
+	if intervalSec < 20 {
+		intervalSec = 60
+	}
+	startTs := s.nextSliceStart(now, intervalSec, windowSec)
+	if startTs > now {
+		startTs = now
+	}
 
 	consumeLogs, consumeTrunc, err := api.ListLogsBounded(ctx, newapi.LogQuery{
 		Type:           newapi.LogTypeConsume,
@@ -165,15 +173,110 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	if consumeTrunc || errTrunc {
 		snap.Detail.Degraded = true
-		snap.Detail.DegradedMsg = "log window truncated at 1000 rows; request alerts suppressed for incomplete window"
+		snap.Detail.DegradedMsg = "log slice truncated at 1000 rows; request alerts suppressed for incomplete slice"
 	}
 
 	s.analyzeLogs(consumeLogs, errorLogs, cfg, snap)
+	if err := s.saveSnapshot(snap); err != nil {
+		return snap, err
+	}
 	if !snap.Detail.Degraded {
-		s.evaluateRequestAlerts(ctx, cfg, snap)
+		agg, aggDegraded := s.aggregateWindow(now-windowSec, now)
+		if !aggDegraded {
+			s.evaluateRequestAlerts(ctx, cfg, agg)
+		}
 	}
 
-	return snap, s.saveSnapshot(snap)
+	return snap, nil
+}
+
+// nextSliceStart returns last_checked_at+1 for contiguous non-overlapping slices, capped to [now-windowSec, now].
+func (s *Service) nextSliceStart(now, intervalSec, windowSec int64) int64 {
+	var lastChecked int64
+	_ = s.store.DB.QueryRow(`SELECT COALESCE(MAX(checked_at), 0) FROM monitor_snapshots WHERE gateway_ok = 1`).Scan(&lastChecked)
+	if lastChecked <= 0 {
+		sliceSec := intervalSec
+		if sliceSec > windowSec {
+			sliceSec = windowSec
+		}
+		return now - sliceSec + 1
+	}
+	start := lastChecked + 1
+	if now-start+1 > windowSec {
+		start = now - windowSec + 1
+	}
+	return start
+}
+
+// aggregateWindow combines all saved slices within [since, until] into one sliding-window Snapshot for alerting.
+func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
+	rows, err := s.store.DB.Query(`
+		SELECT total_requests, failed_requests, fallback_requests, stalled_requests, p95_frt_ms, detail_json
+		FROM monitor_snapshots
+		WHERE gateway_ok = 1 AND checked_at >= ? AND checked_at <= ?
+		ORDER BY checked_at DESC`, since, until)
+	if err != nil {
+		return nil, true
+	}
+	defer rows.Close()
+
+	agg := &Snapshot{CheckedAt: until, GatewayOK: true}
+	modelMap := make(map[string]*ModelStat)
+	degraded := false
+
+	for rows.Next() {
+		var total, failed, fb, stalled int
+		var p95 float64
+		var detailJSON string
+		if err := rows.Scan(&total, &failed, &fb, &stalled, &p95, &detailJSON); err != nil {
+			continue
+		}
+		agg.TotalRequests += total
+		agg.FailedRequests += failed
+		agg.FallbackRequests += fb
+		agg.StalledRequests += stalled
+		if p95 > agg.P95FRTMs {
+			agg.P95FRTMs = p95
+		}
+		var d SnapshotDetail
+		if json.Unmarshal([]byte(detailJSON), &d) == nil {
+			if d.Degraded {
+				degraded = true
+			}
+			for _, m := range d.Models {
+				ms, ok := modelMap[m.Model]
+				if !ok {
+					ms = &ModelStat{Model: m.Model}
+					modelMap[m.Model] = ms
+				}
+				ms.Total += m.Total
+				ms.Failed += m.Failed
+				ms.Fallback += m.Fallback
+				ms.Stalled += m.Stalled
+			}
+			for _, se := range d.SampleErrors {
+				if len(agg.Detail.SampleErrors) < 10 {
+					agg.Detail.SampleErrors = append(agg.Detail.SampleErrors, se)
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true
+	}
+
+	if agg.TotalRequests > 0 {
+		agg.ErrorRate = math.Round(float64(agg.FailedRequests)/float64(agg.TotalRequests)*10000) / 10000
+	}
+	models := make([]ModelStat, 0, len(modelMap))
+	for _, ms := range modelMap {
+		if ms.Total > 0 {
+			ms.ErrRate = math.Round(float64(ms.Failed)/float64(ms.Total)*10000) / 10000
+		}
+		models = append(models, *ms)
+	}
+	agg.Detail.Models = models
+	return agg, degraded
 }
 
 func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) (hasCPU, hasMem, hasDisk bool) {

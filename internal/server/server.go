@@ -2,11 +2,15 @@ package server
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +38,7 @@ const (
 type Server struct {
 	cfg           *config.Config
 	sessionSecret string
+	credHash      string
 	store         *db.Store
 	sm            *settings.Manager
 	api           *newapi.Client
@@ -42,6 +47,8 @@ type Server struct {
 	balance       *balance.Service
 	notify        *notify.Service
 	loginLimiter  *loginRateLimiter
+	revokedMu     sync.RWMutex
+	revokedJTIs   map[string]int64
 	mux           *http.ServeMux
 }
 
@@ -56,9 +63,11 @@ func New(
 	b *balance.Service,
 	n *notify.Service,
 ) *Server {
+	credSum := sha256.Sum256([]byte(cfg.AdminUser + "\x00" + cfg.AdminPassword))
 	s := &Server{
 		cfg:           cfg,
 		sessionSecret: sessionSecret,
+		credHash:      hex.EncodeToString(credSum[:8]),
 		store:         store,
 		sm:            sm,
 		api:           api,
@@ -67,6 +76,7 @@ func New(
 		balance:       b,
 		notify:        n,
 		loginLimiter:  newLoginRateLimiter(10, 5*time.Minute),
+		revokedJTIs:   make(map[string]int64),
 		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -118,7 +128,7 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
-	if !s.loginLimiter.Allow(ip) {
+	if !s.loginLimiter.ConsumeAttempt(ip) {
 		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
 		return
 	}
@@ -134,7 +144,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(s.cfg.AdminUser)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.AdminPassword)) == 1
 	if !userOK || !passOK {
-		s.loginLimiter.RecordFailure(ip)
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
@@ -154,7 +163,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"username": req.Username})
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if jti, exp, ok := s.parseSessionJTI(r); ok {
+		s.revokeJTI(jti, exp)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -186,41 +198,79 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 }
 
 func (s *Server) signSession(username string, exp int64) string {
-	payload := fmt.Sprintf("%s:%d", username, exp)
+	var jtiBuf [12]byte
+	_, _ = rand.Read(jtiBuf[:])
+	jti := hex.EncodeToString(jtiBuf[:])
+	payload := fmt.Sprintf("%s:%d:%s:%s", username, exp, s.credHash, jti)
 	mac := hmac.New(sha256.New, []byte(s.sessionSecret))
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
 }
 
-func (s *Server) verifyRequest(r *http.Request) (string, bool) {
+func (s *Server) parseSession(r *http.Request) (user string, exp int64, credHash string, jti string, ok bool) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
-		return "", false
+		return "", 0, "", "", false
 	}
 	parts := strings.SplitN(c.Value, ".", 2)
 	if len(parts) != 2 {
-		return "", false
+		return "", 0, "", "", false
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", false
+		return "", 0, "", "", false
 	}
 	mac := hmac.New(sha256.New, []byte(s.sessionSecret))
 	mac.Write(payloadBytes)
 	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expected)) != 1 {
-		return "", false
+		return "", 0, "", "", false
 	}
-	fields := strings.SplitN(string(payloadBytes), ":", 2)
-	if len(fields) != 2 {
-		return "", false
+	fields := strings.SplitN(string(payloadBytes), ":", 4)
+	if len(fields) != 4 {
+		return "", 0, "", "", false
 	}
-	exp, err := strconv.ParseInt(fields[1], 10, 64)
+	exp, err = strconv.ParseInt(fields[1], 10, 64)
 	if err != nil || time.Now().Unix() > exp {
+		return "", 0, "", "", false
+	}
+	return fields[0], exp, fields[2], fields[3], true
+}
+
+func (s *Server) parseSessionJTI(r *http.Request) (string, int64, bool) {
+	_, exp, _, jti, ok := s.parseSession(r)
+	return jti, exp, ok
+}
+
+func (s *Server) revokeJTI(jti string, exp int64) {
+	now := time.Now().Unix()
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	for k, e := range s.revokedJTIs {
+		if e < now {
+			delete(s.revokedJTIs, k)
+		}
+	}
+	s.revokedJTIs[jti] = exp
+}
+
+func (s *Server) verifyRequest(r *http.Request) (string, bool) {
+	user, _, credHash, jti, ok := s.parseSession(r)
+	if !ok {
 		return "", false
 	}
-	return fields[0], true
+	// Invalidate sessions automatically if admin credentials were rotated.
+	if subtle.ConstantTimeCompare([]byte(credHash), []byte(s.credHash)) != 1 {
+		return "", false
+	}
+	s.revokedMu.RLock()
+	_, revoked := s.revokedJTIs[jti]
+	s.revokedMu.RUnlock()
+	if revoked {
+		return "", false
+	}
+	return user, true
 }
 
 // --- Overview ---
@@ -581,11 +631,14 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 // handleTestSMTP tests the submitted SMTP config directly without mutating persisted settings.
 func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 	cfg := s.sm.Get().SMTP
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &cfg); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid smtp config")
-			return
-		}
+	if err := decodeOptionalJSON(w, r, &cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid smtp config")
+		return
+	}
+	if strings.TrimSpace(cfg.Host) == "" || cfg.Port <= 0 || cfg.Port > 65535 ||
+		strings.TrimSpace(cfg.From) == "" || strings.TrimSpace(cfg.To) == "" {
+		writeErr(w, http.StatusBadRequest, "smtp host, port, from, and to are required")
+		return
 	}
 	if err := notify.SendEmailWithConfig(
 		r.Context(),
@@ -602,11 +655,9 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 // handleTestNewAPI tests the submitted new-api config directly and reports capability coverage.
 func (s *Server) handleTestNewAPI(w http.ResponseWriter, r *http.Request) {
 	cfg := s.sm.Get().NewAPI
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &cfg); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid new_api config")
-			return
-		}
+	if err := decodeOptionalJSON(w, r, &cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid new_api config")
+		return
 	}
 	client := newapi.NewPinnedClient(cfg)
 	if err := client.PingStatus(r.Context()); err != nil {
@@ -618,14 +669,34 @@ func (s *Server) handleTestNewAPI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "鉴权访问 /api/user/ 失败: "+err.Error())
 		return
 	}
-	opsOK := true
-	if _, err := client.GetPerformanceStats(r.Context()); err != nil {
-		opsOK = false
+	// Probe optional/job-required capabilities so operators see missing scopes immediately.
+	caps := map[string]bool{
+		"billing_read": false,
+		"log_read":     false,
+		"audit_read":   false,
+		"channel_read": false,
+		"ops_read":     false, // Requires Root role + ops:read in new-api
+	}
+	if _, err := client.ListTopUps(r.Context(), 1, 1, ""); err == nil {
+		caps["billing_read"] = true
+	}
+	if _, err := client.ListLogs(r.Context(), newapi.LogQuery{Page: 1, PageSize: 1}); err == nil {
+		caps["log_read"] = true
+	}
+	if _, err := client.ListAuditLogs(r.Context(), "", 1, 1); err == nil {
+		caps["audit_read"] = true
+	}
+	if _, err := client.ListChannels(r.Context(), 1, 1); err == nil {
+		caps["channel_read"] = true
+	}
+	if _, err := client.GetPerformanceStats(r.Context()); err == nil {
+		caps["ops_read"] = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"total_users": page.Total,
-		"ops_read":    opsOK,
+		"ok":           true,
+		"total_users":  page.Total,
+		"ops_read":     caps["ops_read"],
+		"capabilities": caps,
 	})
 }
 
@@ -658,6 +729,15 @@ func (s *Server) spaHandler() http.Handler {
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
@@ -693,10 +773,21 @@ func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
 	}
 }
 
-func (l *loginRateLimiter) Allow(ip string) bool {
+func (l *loginRateLimiter) ConsumeAttempt(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := time.Now().Add(-l.window)
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+
+	// Periodically evict expired IP buckets to bound memory.
+	if len(l.attempts) > 1000 {
+		for k, list := range l.attempts {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(l.attempts, k)
+			}
+		}
+	}
+
 	ts := l.attempts[ip]
 	kept := ts[:0]
 	for _, t := range ts {
@@ -704,14 +795,12 @@ func (l *loginRateLimiter) Allow(ip string) bool {
 			kept = append(kept, t)
 		}
 	}
-	l.attempts[ip] = kept
-	return len(kept) < l.maxFails
-}
-
-func (l *loginRateLimiter) RecordFailure(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.attempts[ip] = append(l.attempts[ip], time.Now())
+	if len(kept) >= l.maxFails {
+		l.attempts[ip] = kept
+		return false
+	}
+	l.attempts[ip] = append(kept, now)
+	return true
 }
 
 func (l *loginRateLimiter) Reset(ip string) {

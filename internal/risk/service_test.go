@@ -163,4 +163,85 @@ func TestManualActionProtectionsAndAdditiveRevert(t *testing.T) {
 	if err := svc.EvaluateUserByID(context.Background(), 7); err == nil {
 		t.Fatal("expected reevaluate on whitelisted user to fail")
 	}
+
+	// 5. Concurrent reverts must execute upstream credit at most once.
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(8, 'abuser8', 'acted', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_actions(user_id, username, action_type, actor, status, quota_removed, reverted, created_at)
+		VALUES(8, 'abuser8', 'auto_zero_quota', 'system:risk', 'committed', 250000, 0, ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- svc.ManualAction(context.Background(), 8, "revert", "admin:test")
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	successCount := 0
+	for e := range errs {
+		if e == nil {
+			successCount++
+		}
+	}
+	if successCount != 1 {
+		t.Fatalf("expected exactly 1 concurrent revert to succeed, got %d", successCount)
+	}
+
+	// 6. Whitelist/dismiss must be rejected on acted cases (must use revert instead).
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(9, 'abuser9', 'acted', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ManualAction(context.Background(), 9, "whitelist", "admin:test"); err == nil {
+		t.Fatal("expected whitelist on acted case to be rejected")
+	}
+	if err := svc.ManualAction(context.Background(), 9, "dismiss", "admin:test"); err == nil {
+		t.Fatal("expected dismiss on acted case to be rejected")
+	}
+}
+
+// Regression test: topup pagination truncation must fail closed (never allow zeroing when history is incomplete).
+func TestPaidUserCheckFailsClosedWhenTopupHistoryTruncated(t *testing.T) {
+	svc, _, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/user/55":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 55, "username": "u55", "role": 1, "quota": 250000, "used_quota": 0,
+				},
+			})
+		case r.URL.Path == "/api/user/topup":
+			items := make([]map[string]any, 100)
+			for i := range items {
+				items[i] = map[string]any{"id": i + 1, "user_id": 9999, "status": "success"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 5000, "items": items},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	_, ok, reason := svc.checkHardGuardrails(context.Background(), svc.api.Pin(), 55)
+	if ok || reason != "topup_check_failed:topup_history_truncated" {
+		t.Fatalf("expected fail-closed truncation block, got ok=%v reason=%q", ok, reason)
+	}
 }

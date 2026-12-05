@@ -6,5 +6,5 @@ web/dist/
 *.db
 *.db-wal
 *.db-shm
-copilot
-copilot.exe
+/copilot
+/copilot.exe

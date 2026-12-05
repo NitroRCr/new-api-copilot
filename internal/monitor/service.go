@@ -165,11 +165,13 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	if consumeTrunc || errTrunc {
 		snap.Detail.Degraded = true
-		snap.Detail.DegradedMsg = "log window truncated at 1000 rows; rates are lower-bound estimates"
+		snap.Detail.DegradedMsg = "log window truncated at 1000 rows; request alerts suppressed for incomplete window"
 	}
 
 	s.analyzeLogs(consumeLogs, errorLogs, cfg, snap)
-	s.evaluateRequestAlerts(ctx, cfg, snap)
+	if !snap.Detail.Degraded {
+		s.evaluateRequestAlerts(ctx, cfg, snap)
+	}
 
 	return snap, s.saveSnapshot(snap)
 }
@@ -268,9 +270,11 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 		k := keyOf(l, "e")
 		if existing, ok := byReq[k]; ok {
 			if !existing.failed {
-				// Consume succeeded for this request_id despite an earlier attempt error => fallback saved it.
-				existing.fallback = true
-			} else if existing.errText == "" {
+				// Consume succeeded for this request_id despite an earlier attempt error; do not
+				// infer cross-channel fallback without distinct-channel evidence in use_channel.
+				continue
+			}
+			if existing.errText == "" {
 				// Preserve existing terminal stream/stall/frt facts; only enrich error text if missing.
 				existing.errText = fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160))
 			}

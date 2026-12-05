@@ -120,7 +120,7 @@ func Default(cfg *config.Config) AppSettings {
 			InitialGiftQuota:        250000, // $0.5 at 500000 quota/$
 			MaxUserAgeDays:          7,
 			CircuitBreakerMax10m:    20,
-			UpdateRemark:            true,
+			UpdateRemark:            false, // Opt-in: new-api PUT /api/user/ rewrites profile fields alongside remark.
 			UseGitHubAPI:            true,
 		},
 		Monitor: MonitorSettings{
@@ -159,8 +159,8 @@ func Validate(s AppSettings) error {
 			return fmt.Errorf("invalid new_api.base_url")
 		}
 	}
-	if s.Risk.ScanIntervalSec < 30 {
-		return fmt.Errorf("risk.scan_interval_sec must be >= 30")
+	if s.Risk.ScanIntervalSec < 30 || s.Risk.ScanIntervalSec > 86400 {
+		return fmt.Errorf("risk.scan_interval_sec must be in [30, 86400]")
 	}
 	if s.Risk.RuleThreshold < 0 || s.Risk.RuleThreshold > 100 ||
 		s.Risk.AutoActionMinRuleScore < 0 || s.Risk.AutoActionMinRuleScore > 100 ||
@@ -180,15 +180,15 @@ func Validate(s AppSettings) error {
 	if s.Risk.MaxUserAgeDays <= 0 {
 		return fmt.Errorf("risk.max_user_age_days must be > 0")
 	}
-	if s.Monitor.IntervalSec < 20 || s.Monitor.WindowSec < 60 {
-		return fmt.Errorf("monitor.interval_sec >= 20 and monitor.window_sec >= 60 required")
+	if s.Monitor.IntervalSec < 20 || s.Monitor.IntervalSec > 3600 || s.Monitor.WindowSec < 60 || s.Monitor.WindowSec > 86400 {
+		return fmt.Errorf("monitor.interval_sec in [20, 3600] and monitor.window_sec in [60, 86400] required")
 	}
 	if s.Monitor.ErrorRateThreshold <= 0 || s.Monitor.ErrorRateThreshold > 1 ||
 		s.Monitor.ModelErrorRateThresh <= 0 || s.Monitor.ModelErrorRateThresh > 1 {
 		return fmt.Errorf("monitor error rate thresholds must be in (0, 1]")
 	}
-	if s.Balance.IntervalMin < 5 || s.Balance.BurnRateWindowHours < 1 {
-		return fmt.Errorf("balance.interval_min >= 5 and burn_rate_window_hours >= 1 required")
+	if s.Balance.IntervalMin < 5 || s.Balance.IntervalMin > 1440 || s.Balance.BurnRateWindowHours < 1 || s.Balance.BurnRateWindowHours > 720 {
+		return fmt.Errorf("balance.interval_min in [5, 1440] and burn_rate_window_hours in [1, 720] required")
 	}
 	if s.SMTP.Enabled {
 		if strings.TrimSpace(s.SMTP.Host) == "" || s.SMTP.Port <= 0 || s.SMTP.Port > 65535 ||
@@ -216,19 +216,28 @@ func NewManager(store *db.Store, cfg *config.Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := Validate(def); err != nil {
+		return nil, fmt.Errorf("invalid persisted/default settings: %w", err)
+	}
 	if !found {
 		if err := store.SetSetting(settingsKey, def); err != nil {
 			return nil, err
 		}
 	}
-	if def.NewAPI.BaseURL != "" {
+	// Only bind the gateway once both BaseURL and AdminToken are configured.
+	if def.NewAPI.BaseURL != "" && def.NewAPI.AdminToken != "" {
+		norm := normalizeGatewayURL(def.NewAPI.BaseURL)
 		var bound string
 		hasBound, err := store.GetSetting(boundGatewayKey, &bound)
 		if err != nil {
 			return nil, err
 		}
 		if !hasBound {
-			_ = store.SetSetting(boundGatewayKey, def.NewAPI.BaseURL)
+			if err := store.SetSetting(boundGatewayKey, norm); err != nil {
+				return nil, err
+			}
+		} else if bound != norm {
+			return nil, fmt.Errorf("database is bound to gateway %q, cannot start with %q", bound, norm)
 		}
 	}
 	return &Manager{store: store, data: def}, nil
@@ -249,18 +258,21 @@ func (m *Manager) Update(next AppSettings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Prevent mixing numeric user/channel IDs across different new-api gateways in the same DB.
-	var bound string
-	hasBound, err := m.store.GetSetting(boundGatewayKey, &bound)
-	if err != nil {
-		return err
-	}
-	if hasBound && bound != "" && next.NewAPI.BaseURL != "" && !strings.EqualFold(bound, next.NewAPI.BaseURL) {
-		return fmt.Errorf("database is bound to gateway %q; use a fresh database to switch to %q", bound, next.NewAPI.BaseURL)
-	}
-	if !hasBound && next.NewAPI.BaseURL != "" {
-		if err := m.store.SetSetting(boundGatewayKey, next.NewAPI.BaseURL); err != nil {
+	// Bind only when a real gateway connection (BaseURL + AdminToken) is configured.
+	if next.NewAPI.BaseURL != "" && next.NewAPI.AdminToken != "" {
+		norm := normalizeGatewayURL(next.NewAPI.BaseURL)
+		var bound string
+		hasBound, err := m.store.GetSetting(boundGatewayKey, &bound)
+		if err != nil {
 			return err
+		}
+		if hasBound && bound != "" && bound != norm {
+			return fmt.Errorf("database is bound to gateway %q; use a fresh database to switch to %q", bound, norm)
+		}
+		if !hasBound {
+			if err := m.store.SetSetting(boundGatewayKey, norm); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -269,4 +281,15 @@ func (m *Manager) Update(next AppSettings) error {
 	}
 	m.data = next
 	return nil
+}
+
+// normalizeGatewayURL lowercases scheme and host while preserving path case.
+func normalizeGatewayURL(raw string) string {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	if err != nil {
+		return strings.TrimRight(strings.TrimSpace(raw), "/")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return strings.TrimRight(u.String(), "/")
 }

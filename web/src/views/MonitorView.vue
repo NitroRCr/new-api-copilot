@@ -50,7 +50,15 @@ onMounted(load)
 
     <div v-if="latest" class="grid-2" style="margin-bottom: 16px">
       <div class="m3-card">
-        <h2 class="m3-card-title"><span>最近窗口按模型统计</span></h2>
+        <h2 class="m3-card-title">
+          <span>最近窗口按模型统计</span>
+          <span v-if="latest.detail?.degraded" class="m3-chip m3-chip-warn" :title="latest.detail?.degraded_msg">
+            数据降级
+          </span>
+        </h2>
+        <div v-if="latest.detail?.degraded" class="muted" style="font-size: 12px; margin-bottom: 10px">
+          {{ latest.detail.degraded_msg }}
+        </div>
         <div v-if="!latest.detail?.models?.length" class="empty-state">近窗口暂无请求</div>
         <div v-else class="m3-table-wrap">
           <table class="m3-table">

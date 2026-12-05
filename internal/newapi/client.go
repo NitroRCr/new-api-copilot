@@ -35,7 +35,7 @@ type Client struct {
 
 func NewClient(sm *settings.Manager) *Client {
 	return &Client{
-		http: &http.Client{Timeout: 20 * time.Second},
+		http: newHTTPClient(),
 		sm:   sm,
 	}
 }
@@ -45,8 +45,24 @@ func NewPinnedClient(cfg settings.NewAPISettings) *Client {
 	c := cfg
 	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	return &Client{
-		http:   &http.Client{Timeout: 20 * time.Second},
+		http:   newHTTPClient(),
 		pinned: &c,
+	}
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Refuse cross-origin redirects so admin tokens never leak outside the bound gateway.
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return fmt.Errorf("refusing cross-host redirect to %s", req.URL.Host)
+			}
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return nil
+		},
 	}
 }
 

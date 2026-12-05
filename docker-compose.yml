@@ -21,6 +21,9 @@ services:
       COPILOT_HOST_DISK_PATH: ${COPILOT_HOST_DISK_PATH:-/}
       TZ: Asia/Shanghai
     volumes:
-      - ./data:/app/data
+      - copilot_data:/app/data
       # 如果开启 COPILOT_HOST_MONITOR=true，可将宿主机根目录只读挂载到 /hostfs 并设置 COPILOT_HOST_DISK_PATH=/hostfs
       # - /:/hostfs:ro
+
+volumes:
+  copilot_data:

@@ -33,9 +33,12 @@ async function save() {
 async function testNewAPI() {
   testingAPI.value = true
   try {
-    await save()
-    const res = await api('/api/settings/test-newapi', { method: 'POST' })
-    notify(`连接成功！当前用户总数：${res.total_users}`)
+    const res = await api('/api/settings/test-newapi', {
+      method: 'POST',
+      body: JSON.stringify(form.value.new_api),
+    })
+    const opsNote = res.ops_read ? '（含 ops:read 监控权限）' : '（无 ops:read，仅基础权限）'
+    notify(`连接成功！用户总数：${res.total_users}${opsNote}`)
   } catch (e: any) {
     notify('测试失败: ' + e.message)
   } finally {
@@ -46,8 +49,10 @@ async function testNewAPI() {
 async function testSMTP() {
   testingSMTP.value = true
   try {
-    await save()
-    await api('/api/settings/test-smtp', { method: 'POST' })
+    await api('/api/settings/test-smtp', {
+      method: 'POST',
+      body: JSON.stringify(form.value.smtp),
+    })
     notify('测试邮件已发送，请查收')
   } catch (e: any) {
     notify('发送失败: ' + e.message)
@@ -90,7 +95,7 @@ onMounted(load)
             <input v-model="form.new_api.admin_token" type="password" class="m3-input" placeholder="Bearer Token" />
           </div>
           <div class="m3-field">
-            <label>Admin User ID (New-Api-User)</label>
+            <label>Admin User ID（旧版兼容，可选）</label>
             <input v-model.number="form.new_api.admin_user_id" type="number" class="m3-input" />
           </div>
         </div>
@@ -188,6 +193,10 @@ onMounted(load)
           <div class="m3-field">
             <label>送审 LLM 规则分阈值</label>
             <input v-model.number="form.risk.rule_threshold" type="number" class="m3-input" />
+          </div>
+          <div class="m3-field">
+            <label>自动清零最低规则分</label>
+            <input v-model.number="form.risk.auto_action_min_rule_score" type="number" class="m3-input" />
           </div>
           <div class="m3-field">
             <label>自动清零风险分阈值</label>

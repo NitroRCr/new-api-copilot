@@ -1,0 +1,166 @@
+package risk
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"new-api-copilot/internal/config"
+	"new-api-copilot/internal/db"
+	"new-api-copilot/internal/llm"
+	"new-api-copilot/internal/newapi"
+	"new-api-copilot/internal/notify"
+	"new-api-copilot/internal/settings"
+)
+
+func setupRiskTestEnv(t *testing.T, handler http.HandlerFunc) (*Service, *db.Store, *settings.Manager) {
+	t.Helper()
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	store, err := db.Open(filepath.Join(t.TempDir(), "risk.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cfg := &config.Config{
+		AdminPassword:    "strong-test-pass",
+		NewAPIBaseURL:    ts.URL,
+		NewAPIAdminToken: "test-token",
+	}
+	sm, err := settings.NewManager(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sm.Get()
+	s.Risk.DryRun = false
+	s.Risk.UseGitHubAPI = false
+	s.Risk.UpdateRemark = false
+	if err := sm.Update(s); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(store, sm, newapi.NewClient(sm), llm.NewClient(sm), notify.NewService(store, sm))
+	return svc, store, sm
+}
+
+// Regression test for Critical #2: payment logs in new-api have Quota=0, and must still block zeroing.
+func TestPaidUserProtectedEvenWhenTopupLogHasZeroQuota(t *testing.T) {
+	var manageCalled bool
+	svc, _, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/user/42":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 42, "username": "paiduser", "role": 1, "quota": 200000, "used_quota": 10000,
+				},
+			})
+		case r.URL.Path == "/api/user/topup":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}},
+			})
+		case r.URL.Path == "/api/log/":
+			// new-api records online payment logs with type=1 and quota=0
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"page": 1, "page_size": 100, "total": 1,
+					"items": []map[string]any{
+						{"id": 1, "user_id": 42, "type": 1, "quota": 0, "content": "在线充值成功，充值金额: $5"},
+					},
+				},
+			})
+		case r.URL.Path == "/api/user/manage":
+			manageCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	_, ok, reason := svc.checkHardGuardrails(context.Background(), svc.api.Pin(), 42)
+	if ok || reason != "has_topup_log" {
+		t.Fatalf("expected guardrail block has_topup_log, got ok=%v reason=%q", ok, reason)
+	}
+	if manageCalled {
+		t.Fatal("upstream manage endpoint must not be called")
+	}
+}
+
+// Regression test for High #3 & #4: whitelist protection, nonexistent case rejection, and additive one-time revert.
+func TestManualActionProtectionsAndAdditiveRevert(t *testing.T) {
+	var mu sync.Mutex
+	var calls []map[string]any
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/user/7":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 7, "username": "abuser7", "role": 1, "quota": 250000, "used_quota": 0,
+				},
+			})
+		case r.URL.Path == "/api/user/topup" || r.URL.Path == "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}},
+			})
+		case r.URL.Path == "/api/user/manage":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			calls = append(calls, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. Nonexistent case must fail before touching upstream.
+	if err := svc.ManualAction(context.Background(), 999, "zero_quota", "admin:test"); err == nil {
+		t.Fatal("expected error for nonexistent risk case")
+	}
+
+	// Seed a review case for user 7.
+	now := time.Now().Unix()
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(7, 'abuser7', 'review', 'suspicious', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Manual zero_quota succeeds and records committed quota_removed=250000.
+	if err := svc.ManualAction(context.Background(), 7, "zero_quota", "admin:test"); err != nil {
+		t.Fatalf("manual zero_quota failed: %v", err)
+	}
+
+	// 3. Revert must use mode="add" (preserving any post-zero recharge) and whitelist the user.
+	if err := svc.ManualAction(context.Background(), 7, "revert", "admin:test"); err != nil {
+		t.Fatalf("revert failed: %v", err)
+	}
+	if len(calls) != 2 || calls[1]["mode"] != "add" || calls[1]["value"].(float64) != 250000 {
+		t.Fatalf("expected second manage call to add back 250000, got %+v", calls)
+	}
+
+	// 4. Second revert or zeroing a whitelisted user must be rejected.
+	if err := svc.ManualAction(context.Background(), 7, "revert", "admin:test"); err == nil {
+		t.Fatal("expected second revert to fail")
+	}
+	if err := svc.ManualAction(context.Background(), 7, "zero_quota", "admin:test"); err == nil {
+		t.Fatal("expected zero_quota on whitelisted user to fail")
+	}
+	if err := svc.EvaluateUserByID(context.Background(), 7); err == nil {
+		t.Fatal("expected reevaluate on whitelisted user to fail")
+	}
+}

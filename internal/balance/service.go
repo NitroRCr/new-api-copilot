@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"new-api-copilot/internal/db"
@@ -32,18 +33,22 @@ type ChannelConfig struct {
 	MinHours        float64 `json:"min_hours"`        // <0 means use global default
 	CriticalBalance float64 `json:"critical_balance"` // <0 means use global default
 	CriticalHours   float64 `json:"critical_hours"`   // <0 means use global default
+	LastPollStatus  string  `json:"last_poll_status"` // ok | error | unsupported
+	LastPollError   string  `json:"last_poll_error"`
+	LastPollAt      int64   `json:"last_poll_at"`
 }
 
 type ChannelSummary struct {
-	ChannelID          int             `json:"channel_id"`
-	Name               string          `json:"name"`
-	CurrentBalance     float64         `json:"current_balance"`
-	LastCheckedAt      int64           `json:"last_checked_at"`
-	BurnRatePerHour    float64         `json:"burn_rate_per_hour"`
-	EstimatedHoursLeft *float64        `json:"estimated_hours_left"`
-	Status             string          `json:"status"` // ok | warning | critical | disabled
-	Config             ChannelConfig   `json:"config"`
-	History            []BalancePoint  `json:"history"`
+	ChannelID          int            `json:"channel_id"`
+	Name               string         `json:"name"`
+	CurrentBalance     float64        `json:"current_balance"`
+	LastCheckedAt      int64          `json:"last_checked_at"`
+	BurnRatePerHour    float64        `json:"burn_rate_per_hour"`
+	EstimatedHoursLeft *float64       `json:"estimated_hours_left"`
+	Status             string         `json:"status"` // ok | warning | critical | disabled | stale | error
+	LastPollError      string         `json:"last_poll_error,omitempty"`
+	Config             ChannelConfig  `json:"config"`
+	History            []BalancePoint `json:"history"`
 }
 
 type BalancePoint struct {
@@ -53,17 +58,18 @@ type BalancePoint struct {
 
 func (s *Service) CheckOnce(ctx context.Context) (int, error) {
 	cfg := s.sm.Get().Balance
-	if !cfg.Enabled || !s.api.Configured() {
+	api := s.api.Pin()
+	if !cfg.Enabled || !api.Configured() {
 		return 0, nil
 	}
 
-	page, err := s.api.ListChannels(ctx, 1, 200)
+	channels, err := api.ListAllEnabledChannels(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("list channels: %w", err)
 	}
 
 	checked := 0
-	for _, ch := range page.Items {
+	for _, ch := range channels {
 		if ch.ChannelInfo.IsMultiKey {
 			continue
 		}
@@ -72,26 +78,33 @@ func (s *Service) CheckOnce(ctx context.Context) (int, error) {
 			continue
 		}
 
-		res, err := s.api.UpdateChannelBalance(ctx, ch.ID)
-		if err != nil || res.RawResponse != "" {
-			// Skip channels that do not support numeric balance query.
+		now := time.Now().Unix()
+		res, err := api.UpdateChannelBalance(ctx, ch.ID)
+		if err != nil {
+			if isUnsupportedBalanceError(err.Error()) {
+				s.recordPollStatus(ch.ID, "unsupported", err.Error(), now)
+			} else {
+				s.recordPollStatus(ch.ID, "error", err.Error(), now)
+			}
+			continue
+		}
+		if res.RawResponse != "" {
+			s.recordPollStatus(ch.ID, "unsupported", "non-numeric raw balance response", now)
 			continue
 		}
 
-		now := time.Now().Unix()
-		_, err = s.store.DB.Exec(
+		if _, err := s.store.DB.Exec(
 			`INSERT INTO channel_balance_snapshots(channel_id, channel_name, balance, checked_at) VALUES(?, ?, ?, ?)`,
 			ch.ID, ch.Name, res.Balance, now,
-		)
-		if err != nil {
-			continue
+		); err != nil {
+			return checked, fmt.Errorf("save balance snapshot for channel %d: %w", ch.ID, err)
 		}
+		s.recordPollStatus(ch.ID, "ok", "", now)
 		checked++
 
-		burnRate, hoursLeft := s.estimateRunway(ch.ID, res.Balance, cfg.BurnRateWindowHours)
-		s.checkThresholds(ch.ID, ch.Name, res.Balance, burnRate, hoursLeft, chCfg, cfg)
+		burnRate, rawHoursLeft := s.estimateRunway(ch.ID, res.Balance, cfg.BurnRateWindowHours)
+		s.checkThresholds(ch.ID, ch.Name, res.Balance, burnRate, rawHoursLeft, chCfg, cfg)
 
-		// Gentle spacing to avoid hammering upstream billing APIs.
 		select {
 		case <-ctx.Done():
 			return checked, ctx.Err()
@@ -103,31 +116,52 @@ func (s *Service) CheckOnce(ctx context.Context) (int, error) {
 
 func (s *Service) ListSummaries() ([]ChannelSummary, error) {
 	cfg := s.sm.Get().Balance
-	rows, err := s.store.DB.Query(`
-		SELECT channel_id, name, enabled, min_balance, min_hours, critical_balance, critical_hours
-		FROM channel_configs
-		ORDER BY channel_id ASC`)
+
+	// Read all configs and close the cursor before running secondary queries (SQLite MaxOpenConns=1).
+	configs, err := s.listChannelConfigs()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var summaries []ChannelSummary
-	for rows.Next() {
-		var cc ChannelConfig
-		var enabled int
-		if err := rows.Scan(&cc.ChannelID, &cc.Name, &enabled, &cc.MinBalance, &cc.MinHours, &cc.CriticalBalance, &cc.CriticalHours); err != nil {
+	now := time.Now().Unix()
+	staleAfterSec := int64(cfg.IntervalMin) * 60 * 3
+	if staleAfterSec < 1800 {
+		staleAfterSec = 1800
+	}
+
+	summaries := make([]ChannelSummary, 0, len(configs))
+	for _, cc := range configs {
+		if cc.LastPollStatus == "unsupported" {
 			continue
 		}
-		cc.Enabled = enabled == 1
-
-		history := s.loadHistory(cc.ChannelID, 48)
-		if len(history) == 0 {
+		history, err := s.loadHistory(cc.ChannelID, 48)
+		if err != nil {
+			return nil, err
+		}
+		if len(history) == 0 && cc.LastPollStatus != "error" {
 			continue
 		}
-		latest := history[len(history)-1]
-		burnRate, hoursLeft := s.estimateRunway(cc.ChannelID, latest.Balance, cfg.BurnRateWindowHours)
-		status := classifyStatus(latest.Balance, hoursLeft, cc, cfg)
+
+		var latest BalancePoint
+		if len(history) > 0 {
+			latest = history[len(history)-1]
+		}
+		burnRate, rawHoursLeft := s.estimateRunway(cc.ChannelID, latest.Balance, cfg.BurnRateWindowHours)
+
+		status := classifyStatus(latest.Balance, rawHoursLeft, cc, cfg)
+		if cc.Enabled {
+			if cc.LastPollStatus == "error" {
+				status = "error"
+			} else if latest.CheckedAt > 0 && now-latest.CheckedAt > staleAfterSec && status == "ok" {
+				status = "stale"
+			}
+		}
+
+		var displayHours *float64
+		if rawHoursLeft != nil {
+			h := math.Round(*rawHoursLeft*10) / 10
+			displayHours = &h
+		}
 
 		summaries = append(summaries, ChannelSummary{
 			ChannelID:          cc.ChannelID,
@@ -135,13 +169,45 @@ func (s *Service) ListSummaries() ([]ChannelSummary, error) {
 			CurrentBalance:     math.Round(latest.Balance*100) / 100,
 			LastCheckedAt:      latest.CheckedAt,
 			BurnRatePerHour:    math.Round(burnRate*1000) / 1000,
-			EstimatedHoursLeft: hoursLeft,
+			EstimatedHoursLeft: displayHours,
 			Status:             status,
+			LastPollError:      cc.LastPollError,
 			Config:             cc,
 			History:            history,
 		})
 	}
 	return summaries, nil
+}
+
+func (s *Service) listChannelConfigs() ([]ChannelConfig, error) {
+	rows, err := s.store.DB.Query(`
+		SELECT channel_id, name, enabled, min_balance, min_hours, critical_balance, critical_hours,
+		       last_poll_status, last_poll_error, last_poll_at
+		FROM channel_configs
+		ORDER BY channel_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var configs []ChannelConfig
+	for rows.Next() {
+		var cc ChannelConfig
+		var enabled int
+		if err := rows.Scan(
+			&cc.ChannelID, &cc.Name, &enabled,
+			&cc.MinBalance, &cc.MinHours, &cc.CriticalBalance, &cc.CriticalHours,
+			&cc.LastPollStatus, &cc.LastPollError, &cc.LastPollAt,
+		); err != nil {
+			return nil, err
+		}
+		cc.Enabled = enabled == 1
+		configs = append(configs, cc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return configs, nil
 }
 
 func (s *Service) UpdateChannelConfig(cc ChannelConfig) error {
@@ -161,7 +227,18 @@ func (s *Service) UpdateChannelConfig(cc ChannelConfig) error {
 	return err
 }
 
-// estimateRunway calculates hourly burn rate from consecutive negative deltas (ignoring top-ups).
+func (s *Service) recordPollStatus(channelID int, status, errMsg string, ts int64) {
+	if len(errMsg) > 300 {
+		errMsg = errMsg[:300]
+	}
+	_, _ = s.store.DB.Exec(
+		`UPDATE channel_configs SET last_poll_status = ?, last_poll_error = ?, last_poll_at = ? WHERE channel_id = ?`,
+		status, errMsg, ts, channelID,
+	)
+}
+
+// estimateRunway calculates hourly burn rate from consecutive negative deltas (ignoring recharge jumps).
+// Returns unrounded hoursLeft so threshold comparisons are exact.
 func (s *Service) estimateRunway(channelID int, currentBalance float64, windowHours int) (burnRate float64, hoursLeft *float64) {
 	if windowHours <= 0 {
 		windowHours = 24
@@ -179,7 +256,7 @@ func (s *Service) estimateRunway(channelID int, currentBalance float64, windowHo
 	var pts []BalancePoint
 	for rows.Next() {
 		var p BalancePoint
-		if rows.Scan(&p.Balance, &p.CheckedAt) == nil {
+		if err := rows.Scan(&p.Balance, &p.CheckedAt); err == nil {
 			pts = append(pts, p)
 		}
 	}
@@ -190,23 +267,22 @@ func (s *Service) estimateRunway(channelID int, currentBalance float64, windowHo
 	var totalSpent, totalHours float64
 	for i := 1; i < len(pts); i++ {
 		dtHours := float64(pts[i].CheckedAt-pts[i-1].CheckedAt) / 3600.0
-		if dtHours <= 0 {
+		if dtHours <= 0 || dtHours > float64(windowHours) {
 			continue
 		}
 		delta := pts[i-1].Balance - pts[i].Balance
 		if delta >= 0 {
-			// Normal consumption or idle period; ignore negative delta (recharge/topup jump).
 			totalSpent += delta
 			totalHours += dtHours
 		}
 	}
-	if totalHours < 0.1 || totalSpent <= 0 {
+	if totalHours < 0.25 || totalSpent <= 0 {
 		return 0, nil
 	}
 
 	burnRate = totalSpent / totalHours
 	if burnRate > 0 && currentBalance >= 0 {
-		h := math.Round((currentBalance/burnRate)*10) / 10
+		h := currentBalance / burnRate
 		hoursLeft = &h
 	}
 	return burnRate, hoursLeft
@@ -258,10 +334,16 @@ func effective(override, fallback float64) float64 {
 func (s *Service) getOrCreateConfig(channelID int, name string) ChannelConfig {
 	var cc ChannelConfig
 	var enabled int
-	err := s.store.DB.QueryRow(
-		`SELECT channel_id, name, enabled, min_balance, min_hours, critical_balance, critical_hours FROM channel_configs WHERE channel_id = ?`,
+	err := s.store.DB.QueryRow(`
+		SELECT channel_id, name, enabled, min_balance, min_hours, critical_balance, critical_hours,
+		       last_poll_status, last_poll_error, last_poll_at
+		FROM channel_configs WHERE channel_id = ?`,
 		channelID,
-	).Scan(&cc.ChannelID, &cc.Name, &enabled, &cc.MinBalance, &cc.MinHours, &cc.CriticalBalance, &cc.CriticalHours)
+	).Scan(
+		&cc.ChannelID, &cc.Name, &enabled,
+		&cc.MinBalance, &cc.MinHours, &cc.CriticalBalance, &cc.CriticalHours,
+		&cc.LastPollStatus, &cc.LastPollError, &cc.LastPollAt,
+	)
 	if err == sql.ErrNoRows {
 		cc = ChannelConfig{
 			ChannelID:       channelID,
@@ -271,6 +353,7 @@ func (s *Service) getOrCreateConfig(channelID int, name string) ChannelConfig {
 			MinHours:        -1,
 			CriticalBalance: -1,
 			CriticalHours:   -1,
+			LastPollStatus:  "ok",
 		}
 		_ = s.UpdateChannelConfig(cc)
 		return cc
@@ -283,26 +366,34 @@ func (s *Service) getOrCreateConfig(channelID int, name string) ChannelConfig {
 	return cc
 }
 
-func (s *Service) loadHistory(channelID, limit int) []BalancePoint {
+func (s *Service) loadHistory(channelID, limit int) ([]BalancePoint, error) {
 	rows, err := s.store.DB.Query(`
 		SELECT balance, checked_at FROM channel_balance_snapshots
 		WHERE channel_id = ?
 		ORDER BY checked_at DESC LIMIT ?`, channelID, limit)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
 	var rev []BalancePoint
 	for rows.Next() {
 		var p BalancePoint
-		if rows.Scan(&p.Balance, &p.CheckedAt) == nil {
-			rev = append(rev, p)
+		if err := rows.Scan(&p.Balance, &p.CheckedAt); err != nil {
+			return nil, err
 		}
+		rev = append(rev, p)
 	}
-	// Reverse to chronological order.
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
-	return rev
+	return rev, nil
+}
+
+func isUnsupportedBalanceError(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "not support") || strings.Contains(low, "不支持") || strings.Contains(low, "not implemented")
 }

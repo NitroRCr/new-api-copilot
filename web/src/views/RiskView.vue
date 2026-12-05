@@ -146,7 +146,7 @@ onMounted(load)
               <td @click.stop>
                 <div style="display: flex; gap: 6px; flex-wrap: wrap">
                   <button
-                    v-if="c.status !== 'acted'"
+                    v-if="c.status !== 'acted' && !c.whitelisted"
                     class="m3-btn m3-btn-sm m3-btn-danger"
                     @click="doAction(c.user_id, 'zero_quota')"
                   >
@@ -179,7 +179,13 @@ onMounted(load)
       <div class="m3-card-title">
         <span>详情：#{{ selected.user_id }} {{ selected.username }}</span>
         <div style="display: flex; gap: 8px">
-          <button class="m3-btn m3-btn-sm m3-btn-tonal" @click="reevaluate(selected.user_id)">重新评估</button>
+          <button
+            v-if="selected.status !== 'acted' && !selected.whitelisted"
+            class="m3-btn m3-btn-sm m3-btn-tonal"
+            @click="reevaluate(selected.user_id)"
+          >
+            重新评估
+          </button>
           <button class="m3-btn m3-btn-sm m3-btn-outlined" @click="selected = null">关闭</button>
         </div>
       </div>

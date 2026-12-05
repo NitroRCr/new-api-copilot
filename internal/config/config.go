@@ -7,12 +7,15 @@ import (
 	"strings"
 )
 
+const placeholderPassword = "change-me-to-a-strong-password"
+
 type Config struct {
 	ListenAddr       string
 	DBPath           string
 	AdminUser        string
 	AdminPassword    string
 	SessionSecret    string
+	CookieSecure     bool
 	WebDistDir       string
 	HostMonitor      bool
 	HostDiskPath     string
@@ -28,6 +31,7 @@ func Load() (*Config, error) {
 		AdminUser:        envOr("COPILOT_ADMIN_USER", "admin"),
 		AdminPassword:    strings.TrimSpace(os.Getenv("COPILOT_ADMIN_PASSWORD")),
 		SessionSecret:    strings.TrimSpace(os.Getenv("COPILOT_SESSION_SECRET")),
+		CookieSecure:     envBool("COPILOT_COOKIE_SECURE", false),
 		WebDistDir:       envOr("COPILOT_WEB_DIST", "./web/dist"),
 		HostMonitor:      envBool("COPILOT_HOST_MONITOR", false),
 		HostDiskPath:     envOr("COPILOT_HOST_DISK_PATH", "/"),
@@ -39,8 +43,8 @@ func Load() (*Config, error) {
 	if cfg.AdminPassword == "" {
 		return nil, fmt.Errorf("COPILOT_ADMIN_PASSWORD is required")
 	}
-	if cfg.SessionSecret == "" {
-		cfg.SessionSecret = cfg.AdminPassword + "::copilot-session-v1"
+	if cfg.AdminPassword == placeholderPassword || len(cfg.AdminPassword) < 8 {
+		return nil, fmt.Errorf("COPILOT_ADMIN_PASSWORD must be at least 8 characters and not the example placeholder")
 	}
 	return cfg, nil
 }

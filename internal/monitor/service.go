@@ -46,6 +46,8 @@ type SnapshotDetail struct {
 	SampleErrors []string                `json:"sample_errors"`
 	Instances    []newapi.SystemInstance `json:"instances,omitempty"`
 	HostSource   string                  `json:"host_source"` // host | new_api | none
+	Degraded     bool                    `json:"degraded"`
+	DegradedMsg  string                  `json:"degraded_msg,omitempty"`
 }
 
 type Snapshot struct {
@@ -66,8 +68,8 @@ type Snapshot struct {
 }
 
 type logOther struct {
-	FRT          float64 `json:"frt"`
-	AdminInfo    struct {
+	FRT       float64 `json:"frt"`
+	AdminInfo struct {
 		UseChannel []any `json:"use_channel"`
 	} `json:"admin_info"`
 	StreamStatus *struct {
@@ -84,19 +86,23 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 		return nil, nil
 	}
 
+	api := s.api.Pin()
 	now := time.Now().Unix()
 	snap := &Snapshot{CheckedAt: now}
 
-	// 1. Hardware metrics (optional host collector first, independent of new-api liveness).
-	s.collectHardware(ctx, cfg, snap)
+	// 1. Hardware metrics first (independent of new-api liveness).
+	hostHasCPU, hostHasMem, hostHasDisk := s.collectHardware(ctx, cfg, snap)
 
-	if !s.api.Configured() {
+	if !api.Configured() {
+		s.evaluateHardwareAlerts(cfg, snap, hostHasCPU, hostHasMem, hostHasDisk)
 		return snap, s.saveSnapshot(snap)
 	}
 
 	// 2. Gateway liveness probe.
-	if err := s.api.PingStatus(ctx); err != nil {
+	if err := api.PingStatus(ctx); err != nil {
 		snap.GatewayOK = false
+		snap.Detail.Degraded = true
+		snap.Detail.DegradedMsg = "gateway unreachable"
 		snap.Detail.SampleErrors = append(snap.Detail.SampleErrors, "gateway ping failed: "+err.Error())
 		_, _, _ = s.notify.Emit(notify.AlertInput{
 			Category: "monitor",
@@ -105,67 +111,81 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 			Title:    "new-api 网关不可达",
 			Body:     fmt.Sprintf("探测 /api/status 失败：%v\n宿主机状态：CPU %.1f%% | 内存 %.1f%% | 磁盘 %.1f%%", err, snap.CPUPercent, snap.MemPercent, snap.DiskPercent),
 		})
+		s.evaluateHardwareAlerts(cfg, snap, hostHasCPU, hostHasMem, hostHasDisk)
 		return snap, s.saveSnapshot(snap)
 	}
 	snap.GatewayOK = true
 
 	// 3. Supplement with new-api performance stats & cluster instances.
-	if stats, err := s.api.GetPerformanceStats(ctx); err == nil {
+	if stats, err := api.GetPerformanceStats(ctx); err == nil {
 		snap.Goroutines = stats.MemoryStats.NumGoroutine
-		if snap.Detail.HostSource == "none" && stats.DiskSpaceInfo.UsedPercent > 0 {
+		if !hostHasDisk && stats.DiskSpaceInfo.UsedPercent > 0 {
 			snap.DiskPercent = round1(stats.DiskSpaceInfo.UsedPercent)
-			snap.Detail.HostSource = "new_api"
+			hostHasDisk = true
+			if snap.Detail.HostSource == "none" {
+				snap.Detail.HostSource = "new_api"
+			}
 		}
 	}
-	if instances, err := s.api.ListSystemInstances(ctx); err == nil {
+	if instances, err := api.ListSystemInstances(ctx); err == nil {
 		snap.Detail.Instances = instances
 	}
 
-	// 4. Analyze recent user-facing request outcomes.
+	// Always evaluate hardware alerts regardless of log-fetch status.
+	s.evaluateHardwareAlerts(cfg, snap, hostHasCPU, hostHasMem, hostHasDisk)
+
+	// 4. Fetch bounded complete windows for consume & error logs.
 	windowSec := int64(cfg.WindowSec)
 	if windowSec <= 0 {
 		windowSec = 300
 	}
 	startTs := now - windowSec
 
-	consumeLogs, err := s.api.ListLogs(ctx, newapi.LogQuery{
+	consumeLogs, consumeTrunc, err := api.ListLogsBounded(ctx, newapi.LogQuery{
 		Type:           newapi.LogTypeConsume,
 		StartTimestamp: startTs,
 		EndTimestamp:   now,
-		Page:           1,
-		PageSize:       200,
-	})
+	}, 10)
 	if err != nil {
+		snap.Detail.Degraded = true
+		snap.Detail.DegradedMsg = "consume logs fetch failed: " + err.Error()
+		_ = s.saveSnapshot(snap)
 		return snap, err
 	}
-	errorLogs, err := s.api.ListLogs(ctx, newapi.LogQuery{
+	errorLogs, errTrunc, err := api.ListLogsBounded(ctx, newapi.LogQuery{
 		Type:           newapi.LogTypeError,
 		StartTimestamp: startTs,
 		EndTimestamp:   now,
-		Page:           1,
-		PageSize:       200,
-	})
+	}, 10)
 	if err != nil {
+		snap.Detail.Degraded = true
+		snap.Detail.DegradedMsg = "error logs fetch failed: " + err.Error()
+		_ = s.saveSnapshot(snap)
 		return snap, err
 	}
+	if consumeTrunc || errTrunc {
+		snap.Detail.Degraded = true
+		snap.Detail.DegradedMsg = "log window truncated at 1000 rows; rates are lower-bound estimates"
+	}
 
-	s.analyzeLogs(consumeLogs.Items, errorLogs.Items, cfg, snap)
-	s.evaluateAlerts(ctx, cfg, snap)
+	s.analyzeLogs(consumeLogs, errorLogs, cfg, snap)
+	s.evaluateRequestAlerts(ctx, cfg, snap)
 
 	return snap, s.saveSnapshot(snap)
 }
 
-func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) {
+func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) (hasCPU, hasMem, hasDisk bool) {
 	snap.Detail.HostSource = "none"
 	if !cfg.HostMonitorEnabled {
-		return
+		return false, false, false
 	}
-	snap.Detail.HostSource = "host"
 	if pcts, err := cpu.PercentWithContext(ctx, 200*time.Millisecond, false); err == nil && len(pcts) > 0 {
 		snap.CPUPercent = round1(pcts[0])
+		hasCPU = true
 	}
 	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil {
 		snap.MemPercent = round1(vm.UsedPercent)
+		hasMem = true
 	}
 	diskPath := cfg.HostDiskPath
 	if diskPath == "" {
@@ -173,7 +193,12 @@ func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSetti
 	}
 	if du, err := disk.UsageWithContext(ctx, diskPath); err == nil {
 		snap.DiskPercent = round1(du.UsedPercent)
+		hasDisk = true
 	}
+	if hasCPU || hasMem || hasDisk {
+		snap.Detail.HostSource = "host"
+	}
+	return hasCPU, hasMem, hasDisk
 }
 
 func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.MonitorSettings, snap *Snapshot) {
@@ -204,9 +229,6 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 		if other.FRT > 0 {
 			out.frtMs = other.FRT
 		}
-		if len(other.AdminInfo.UseChannel) > 1 {
-			out.fallback = true
-		}
 
 		// User-facing stream failure classification.
 		if other.StreamStatus != nil && other.StreamStatus.Status == "error" {
@@ -217,7 +239,7 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 				out.stalled = reason == "timeout"
 				out.errText = fmt.Sprintf("[%s] stream %s: %s", l.ModelName, reason, other.StreamStatus.EndError)
 			case "client_gone":
-				// Distinguish stall-induced client_gone from normal user "Stop" button.
+				// Distinguish stall-induced disconnect (0 completion tokens after stall threshold) from normal user stop.
 				if l.CompletionTokens == 0 && l.UseTime >= cfg.ClientGoneStallSec {
 					out.failed = true
 					out.stalled = true
@@ -230,6 +252,12 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 				}
 			}
 		}
+
+		// Count fallback only when request succeeded after switching across distinct channels.
+		if !out.failed && distinctChannelCount(other.AdminInfo.UseChannel) > 1 {
+			out.fallback = true
+		}
+
 		byReq[k] = out
 	}
 
@@ -238,9 +266,14 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 			continue
 		}
 		k := keyOf(l, "e")
-		// If a consume record already exists for the same request_id and succeeded, fallback saved it.
-		if existing, ok := byReq[k]; ok && !existing.failed {
-			existing.fallback = true
+		if existing, ok := byReq[k]; ok {
+			if !existing.failed {
+				// Consume succeeded for this request_id despite an earlier attempt error => fallback saved it.
+				existing.fallback = true
+			} else if existing.errText == "" {
+				// Preserve existing terminal stream/stall/frt facts; only enrich error text if missing.
+				existing.errText = fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160))
+			}
 			continue
 		}
 		byReq[k] = &reqOutcome{
@@ -315,8 +348,37 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 	snap.Detail.Models = models
 }
 
-func (s *Service) evaluateAlerts(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) {
-	// Global error rate alert.
+func (s *Service) evaluateHardwareAlerts(cfg settings.MonitorSettings, snap *Snapshot, hasCPU, hasMem, hasDisk bool) {
+	if hasCPU && cfg.CPUThreshold > 0 && snap.CPUPercent >= cfg.CPUThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_cpu",
+			Severity: "warning",
+			Title:    fmt.Sprintf("宿主机 CPU 使用率过高 (%.1f%%)", snap.CPUPercent),
+			Body:     fmt.Sprintf("当前 CPU %.1f%%，阈值 %.1f%%。", snap.CPUPercent, cfg.CPUThreshold),
+		})
+	}
+	if hasMem && cfg.MemoryThreshold > 0 && snap.MemPercent >= cfg.MemoryThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_mem",
+			Severity: "critical",
+			Title:    fmt.Sprintf("宿主机内存使用率过高 (%.1f%%)", snap.MemPercent),
+			Body:     fmt.Sprintf("当前内存 %.1f%%，阈值 %.1f%%。", snap.MemPercent, cfg.MemoryThreshold),
+		})
+	}
+	if hasDisk && cfg.DiskThreshold > 0 && snap.DiskPercent >= cfg.DiskThreshold {
+		_, _, _ = s.notify.Emit(notify.AlertInput{
+			Category: "system",
+			DedupKey: "hw_disk",
+			Severity: "critical",
+			Title:    fmt.Sprintf("磁盘使用率过高 (%.1f%%)", snap.DiskPercent),
+			Body:     fmt.Sprintf("当前磁盘 %.1f%%，阈值 %.1f%%。", snap.DiskPercent, cfg.DiskThreshold),
+		})
+	}
+}
+
+func (s *Service) evaluateRequestAlerts(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) {
 	if snap.TotalRequests >= cfg.MinRequests && snap.ErrorRate >= cfg.ErrorRateThreshold {
 		body := fmt.Sprintf(
 			"近 %d 秒内共 %d 次请求，最终失败 %d 次（失败率 %.1f%%），卡死/超时 %d 次，Fallback 成功 %d 次，P95 首字延迟 %.0fms。\n\n代表性错误：\n- %s",
@@ -340,7 +402,6 @@ func (s *Service) evaluateAlerts(ctx context.Context, cfg settings.MonitorSettin
 		})
 	}
 
-	// Per-model error rate alert.
 	for _, m := range snap.Detail.Models {
 		if m.Total >= cfg.ModelMinRequests && m.ErrRate >= cfg.ModelErrorRateThresh {
 			_, _, _ = s.notify.Emit(notify.AlertInput{
@@ -353,7 +414,6 @@ func (s *Service) evaluateAlerts(ctx context.Context, cfg settings.MonitorSettin
 		}
 	}
 
-	// P95 latency alert.
 	if cfg.P95FRTThresholdMs > 0 && snap.TotalRequests >= cfg.MinRequests && snap.P95FRTMs >= cfg.P95FRTThresholdMs {
 		_, _, _ = s.notify.Emit(notify.AlertInput{
 			Category: "monitor",
@@ -361,35 +421,6 @@ func (s *Service) evaluateAlerts(ctx context.Context, cfg settings.MonitorSettin
 			Severity: "warning",
 			Title:    fmt.Sprintf("首字延迟 P95 过高 (%.0fms)", snap.P95FRTMs),
 			Body:     fmt.Sprintf("当前 P95 首字延迟 %.0fms，已超过阈值 %.0fms。", snap.P95FRTMs, cfg.P95FRTThresholdMs),
-		})
-	}
-
-	// Hardware resource alerts.
-	if cfg.CPUThreshold > 0 && snap.CPUPercent >= cfg.CPUThreshold {
-		_, _, _ = s.notify.Emit(notify.AlertInput{
-			Category: "system",
-			DedupKey: "hw_cpu",
-			Severity: "warning",
-			Title:    fmt.Sprintf("宿主机 CPU 使用率过高 (%.1f%%)", snap.CPUPercent),
-			Body:     fmt.Sprintf("当前 CPU %.1f%%，阈值 %.1f%%。", snap.CPUPercent, cfg.CPUThreshold),
-		})
-	}
-	if cfg.MemoryThreshold > 0 && snap.MemPercent >= cfg.MemoryThreshold {
-		_, _, _ = s.notify.Emit(notify.AlertInput{
-			Category: "system",
-			DedupKey: "hw_mem",
-			Severity: "critical",
-			Title:    fmt.Sprintf("宿主机内存使用率过高 (%.1f%%)", snap.MemPercent),
-			Body:     fmt.Sprintf("当前内存 %.1f%%，阈值 %.1f%%。", snap.MemPercent, cfg.MemoryThreshold),
-		})
-	}
-	if cfg.DiskThreshold > 0 && snap.DiskPercent >= cfg.DiskThreshold {
-		_, _, _ = s.notify.Emit(notify.AlertInput{
-			Category: "system",
-			DedupKey: "hw_disk",
-			Severity: "critical",
-			Title:    fmt.Sprintf("磁盘使用率过高 (%.1f%%)", snap.DiskPercent),
-			Body:     fmt.Sprintf("当前磁盘 %.1f%%，阈值 %.1f%%。", snap.DiskPercent, cfg.DiskThreshold),
 		})
 	}
 }
@@ -417,15 +448,24 @@ func (s *Service) saveSnapshot(snap *Snapshot) error {
 	return nil
 }
 
+func distinctChannelCount(channels []any) int {
+	seen := make(map[string]struct{}, len(channels))
+	for _, ch := range channels {
+		s := strings.TrimSpace(fmt.Sprint(ch))
+		if s != "" {
+			seen[s] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// Only filter unambiguous end-user billing/prompt errors; never suppress upstream 429 or channel key failures.
 func isIgnorableClientError(content string) bool {
 	low := strings.ToLower(content)
 	for _, kw := range []string{
 		"insufficient_user_quota",
-		"invalid_api_key",
-		"invalid token",
-		"model_not_found",
 		"context_length_exceeded",
-		"rate_limit_exceeded",
+		"model_not_found",
 	} {
 		if strings.Contains(low, kw) {
 			return true

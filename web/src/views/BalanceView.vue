@@ -122,7 +122,8 @@ onMounted(load)
               <td>
                 <span
                   class="m3-chip"
-                  :class="ch.status === 'critical' ? 'm3-chip-err' : ch.status === 'warning' ? 'm3-chip-warn' : ch.status === 'ok' ? 'm3-chip-ok' : ''"
+                  :class="ch.status === 'critical' || ch.status === 'error' ? 'm3-chip-err' : ch.status === 'warning' || ch.status === 'stale' ? 'm3-chip-warn' : ch.status === 'ok' ? 'm3-chip-ok' : ''"
+                  :title="ch.last_poll_error || ''"
                 >
                   {{ ch.status }}
                 </span>

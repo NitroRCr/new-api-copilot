@@ -1,11 +1,14 @@
 package db
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -80,6 +83,22 @@ CREATE TABLE IF NOT EXISTS risk_cases (
 CREATE INDEX IF NOT EXISTS idx_risk_cases_status ON risk_cases(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_risk_cases_verdict ON risk_cases(verdict, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS risk_actions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL,
+	username TEXT NOT NULL,
+	action_type TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	status TEXT NOT NULL,
+	quota_removed INTEGER NOT NULL DEFAULT 0,
+	reverted INTEGER NOT NULL DEFAULT 0,
+	reverted_at INTEGER NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_risk_actions_user ON risk_actions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_risk_actions_breaker ON risk_actions(action_type, status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS risk_feature_index (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	user_id INTEGER NOT NULL,
@@ -107,6 +126,9 @@ CREATE TABLE IF NOT EXISTS channel_configs (
 	min_hours REAL NOT NULL DEFAULT -1,
 	critical_balance REAL NOT NULL DEFAULT -1,
 	critical_hours REAL NOT NULL DEFAULT -1,
+	last_poll_status TEXT NOT NULL DEFAULT 'ok',
+	last_poll_error TEXT NOT NULL DEFAULT '',
+	last_poll_at INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -152,6 +174,11 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(dedup_key, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS alert_cooldowns (
+	dedup_key TEXT PRIMARY KEY,
+	last_sent_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	actor TEXT NOT NULL,
@@ -162,8 +189,22 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
 `
-	_, err := s.DB.Exec(schema)
-	return err
+	if _, err := s.DB.Exec(schema); err != nil {
+		return err
+	}
+
+	// Idempotent column additions for existing databases upgraded in place.
+	alters := []string{
+		`ALTER TABLE channel_configs ADD COLUMN last_poll_status TEXT NOT NULL DEFAULT 'ok'`,
+		`ALTER TABLE channel_configs ADD COLUMN last_poll_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channel_configs ADD COLUMN last_poll_at INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alters {
+		if _, err := s.DB.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetSetting(key string, dst any) (bool, error) {
@@ -189,6 +230,27 @@ func (s *Store) SetSetting(key string, value any) error {
 		key, string(raw), time.Now().Unix(),
 	)
 	return err
+}
+
+// EnsureSecret returns an existing persisted random secret or generates and stores one.
+func (s *Store) EnsureSecret(key string) (string, error) {
+	var existing string
+	found, err := s.GetSetting(key, &existing)
+	if err != nil {
+		return "", err
+	}
+	if found && len(existing) >= 32 {
+		return existing, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	secret := hex.EncodeToString(buf)
+	if err := s.SetSetting(key, secret); err != nil {
+		return "", err
+	}
+	return secret, nil
 }
 
 func (s *Store) RecordAudit(actor, action, target, detail string) {

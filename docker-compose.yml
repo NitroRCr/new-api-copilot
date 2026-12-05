@@ -4,11 +4,14 @@ services:
     container_name: new-api-copilot
     restart: unless-stopped
     ports:
-      - "8090:8090"
+      # 默认仅绑定本机回环，建议配合 Nginx/Caddy 反代 HTTPS；如需局域网直连可改为 "8090:8090"
+      - "${COPILOT_BIND_ADDR:-127.0.0.1:8090}:8090"
     environment:
       COPILOT_ADMIN_USER: ${COPILOT_ADMIN_USER:-admin}
       COPILOT_ADMIN_PASSWORD: ${COPILOT_ADMIN_PASSWORD:?COPILOT_ADMIN_PASSWORD must be set}
       COPILOT_SESSION_SECRET: ${COPILOT_SESSION_SECRET:-}
+      # 通过 HTTPS 反代访问时建议设为 true
+      COPILOT_COOKIE_SECURE: ${COPILOT_COOKIE_SECURE:-false}
       # 可选：首次启动时预填 new-api 连接，之后也可在 WebUI 中修改
       NEW_API_BASE_URL: ${NEW_API_BASE_URL:-}
       NEW_API_ADMIN_TOKEN: ${NEW_API_ADMIN_TOKEN:-}

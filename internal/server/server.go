@@ -7,12 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"new-api-copilot/internal/balance"
@@ -25,22 +26,28 @@ import (
 	"new-api-copilot/internal/settings"
 )
 
-const sessionCookieName = "copilot_session"
+const (
+	sessionCookieName = "copilot_session"
+	maxJSONBodyBytes  = 1 << 20 // 1 MiB
+)
 
 type Server struct {
-	cfg     *config.Config
-	store   *db.Store
-	sm      *settings.Manager
-	api     *newapi.Client
-	risk    *risk.Service
-	monitor *monitor.Service
-	balance *balance.Service
-	notify  *notify.Service
-	mux     *http.ServeMux
+	cfg           *config.Config
+	sessionSecret string
+	store         *db.Store
+	sm            *settings.Manager
+	api           *newapi.Client
+	risk          *risk.Service
+	monitor       *monitor.Service
+	balance       *balance.Service
+	notify        *notify.Service
+	loginLimiter  *loginRateLimiter
+	mux           *http.ServeMux
 }
 
 func New(
 	cfg *config.Config,
+	sessionSecret string,
 	store *db.Store,
 	sm *settings.Manager,
 	api *newapi.Client,
@@ -50,9 +57,17 @@ func New(
 	n *notify.Service,
 ) *Server {
 	s := &Server{
-		cfg: cfg, store: store, sm: sm, api: api,
-		risk: r, monitor: m, balance: b, notify: n,
-		mux: http.NewServeMux(),
+		cfg:           cfg,
+		sessionSecret: sessionSecret,
+		store:         store,
+		sm:            sm,
+		api:           api,
+		risk:          r,
+		monitor:       m,
+		balance:       b,
+		notify:        n,
+		loginLimiter:  newLoginRateLimiter(10, 5*time.Minute),
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -102,20 +117,28 @@ func (s *Server) registerRoutes() {
 // --- Auth ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !s.loginLimiter.Allow(ip) {
+		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(s.cfg.AdminUser)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.AdminPassword)) == 1
 	if !userOK || !passOK {
+		s.loginLimiter.RecordFailure(ip)
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
+	s.loginLimiter.Reset(ip)
 
 	exp := time.Now().Add(7 * 24 * time.Hour).Unix()
 	token := s.signSession(req.Username, exp)
@@ -124,6 +147,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   s.cfg.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 86400,
 	})
@@ -136,6 +160,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   s.cfg.CookieSecure,
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -162,7 +187,7 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 
 func (s *Server) signSession(username string, exp int64) string {
 	payload := fmt.Sprintf("%s:%d", username, exp)
-	mac := hmac.New(sha256.New, []byte(s.cfg.SessionSecret))
+	mac := hmac.New(sha256.New, []byte(s.sessionSecret))
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
@@ -181,7 +206,7 @@ func (s *Server) verifyRequest(r *http.Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	mac := hmac.New(sha256.New, []byte(s.cfg.SessionSecret))
+	mac := hmac.New(sha256.New, []byte(s.sessionSecret))
 	mac.Write(payloadBytes)
 	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expected)) != 1 {
@@ -207,7 +232,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	_ = s.store.DB.QueryRow(`SELECT COUNT(*) FROM alerts WHERE status = 'open'`).Scan(&openAlerts)
 
 	latestSnap := s.queryLatestMonitorSnapshot()
-	channels, _ := s.balance.ListSummaries()
+	channels, err := s.balance.ListSummaries()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	lowChannels := 0
 	for _, ch := range channels {
 		if ch.Status == "warning" || ch.Status == "critical" {
@@ -324,7 +353,7 @@ func (s *Server) handleRiskAction(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
@@ -426,9 +455,6 @@ func (s *Server) handleListChannelBalances(w http.ResponseWriter, _ *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if items == nil {
-		items = []balance.ChannelSummary{}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -448,7 +474,7 @@ func (s *Server) handleUpdateChannelConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var cfg balance.ChannelConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	if err := decodeJSON(w, r, &cfg); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
@@ -537,23 +563,33 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var next settings.AppSettings
-	if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+	// Start from current settings so partial/omitted fields never silently zero out safety controls.
+	next := s.sm.Get()
+	if err := decodeJSON(w, r, &next); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid settings payload")
 		return
 	}
-	next.NewAPI.BaseURL = strings.TrimRight(strings.TrimSpace(next.NewAPI.BaseURL), "/")
 	if err := s.sm.Update(next); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	actor, _ := s.verifyRequest(r)
 	s.store.RecordAudit("admin:"+actor, "update_settings", "settings", "updated application settings")
-	writeJSON(w, http.StatusOK, next)
+	writeJSON(w, http.StatusOK, s.sm.Get())
 }
 
-func (s *Server) handleTestSMTP(w http.ResponseWriter, _ *http.Request) {
-	if err := s.notify.SendEmail(
+// handleTestSMTP tests the submitted SMTP config directly without mutating persisted settings.
+func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
+	cfg := s.sm.Get().SMTP
+	if r.ContentLength > 0 {
+		if err := decodeJSON(w, r, &cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid smtp config")
+			return
+		}
+	}
+	if err := notify.SendEmailWithConfig(
+		r.Context(),
+		cfg,
 		"[TEST] new-api-copilot SMTP 测试邮件",
 		fmt.Sprintf("这是一封来自 new-api-copilot 的测试邮件。\n发送时间：%s", time.Now().Format(time.RFC3339)),
 	); err != nil {
@@ -563,17 +599,34 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleTestNewAPI tests the submitted new-api config directly and reports capability coverage.
 func (s *Server) handleTestNewAPI(w http.ResponseWriter, r *http.Request) {
-	if err := s.api.PingStatus(r.Context()); err != nil {
+	cfg := s.sm.Get().NewAPI
+	if r.ContentLength > 0 {
+		if err := decodeJSON(w, r, &cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid new_api config")
+			return
+		}
+	}
+	client := newapi.NewPinnedClient(cfg)
+	if err := client.PingStatus(r.Context()); err != nil {
 		writeErr(w, http.StatusBadGateway, "Ping /api/status 失败: "+err.Error())
 		return
 	}
-	page, err := s.api.ListUsers(r.Context(), 1, 1, "id", "desc")
+	page, err := client.ListUsers(r.Context(), 1, 1, "id", "desc")
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "鉴权访问 /api/user/ 失败: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "total_users": page.Total})
+	opsOK := true
+	if _, err := client.GetPerformanceStats(r.Context()); err != nil {
+		opsOK = false
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"total_users": page.Total,
+		"ops_read":    opsOK,
+	})
 }
 
 // --- SPA static serving ---
@@ -592,19 +645,19 @@ func (s *Server) spaHandler() http.Handler {
 			return
 		}
 		indexPath := filepath.Join(distDir, "index.html")
-		if _, err := os.Stat(indexPath); err != nil && !os.IsNotExist(err) {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 		if _, err := os.Stat(indexPath); err == nil {
 			http.ServeFile(w, r, indexPath)
 			return
 		}
-		_ = fs.ErrNotExist
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("new-api-copilot API is running. Build web/dist to serve the WebUI."))
 	})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
@@ -615,4 +668,54 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+type loginRateLimiter struct {
+	mu       sync.Mutex
+	maxFails int
+	window   time.Duration
+	attempts map[string][]time.Time
+}
+
+func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
+	return &loginRateLimiter{
+		maxFails: maxFails,
+		window:   window,
+		attempts: make(map[string][]time.Time),
+	}
+}
+
+func (l *loginRateLimiter) Allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := time.Now().Add(-l.window)
+	ts := l.attempts[ip]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	l.attempts[ip] = kept
+	return len(kept) < l.maxFails
+}
+
+func (l *loginRateLimiter) RecordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.attempts[ip] = append(l.attempts[ip], time.Now())
+}
+
+func (l *loginRateLimiter) Reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.attempts, ip)
 }

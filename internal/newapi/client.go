@@ -23,11 +23,14 @@ const (
 	LogTypeError   = 5
 	LogTypeRefund  = 6
 	LogTypeLogin   = 7
+
+	MaxPageSize = 100
 )
 
 type Client struct {
-	http *http.Client
-	sm   *settings.Manager
+	http   *http.Client
+	sm     *settings.Manager
+	pinned *settings.NewAPISettings
 }
 
 func NewClient(sm *settings.Manager) *Client {
@@ -35,6 +38,37 @@ func NewClient(sm *settings.Manager) *Client {
 		http: &http.Client{Timeout: 20 * time.Second},
 		sm:   sm,
 	}
+}
+
+// NewPinnedClient creates a client bound to a fixed connection snapshot.
+func NewPinnedClient(cfg settings.NewAPISettings) *Client {
+	c := cfg
+	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	return &Client{
+		http:   &http.Client{Timeout: 20 * time.Second},
+		pinned: &c,
+	}
+}
+
+// Pin returns a shallow client pinned to the current settings snapshot for one job.
+func (c *Client) Pin() *Client {
+	cfg := c.connSettings()
+	return &Client{
+		http:   c.http,
+		pinned: &cfg,
+	}
+}
+
+func (c *Client) connSettings() settings.NewAPISettings {
+	if c.pinned != nil {
+		return *c.pinned
+	}
+	return c.sm.Get().NewAPI
+}
+
+func (c *Client) Configured() bool {
+	cfg := c.connSettings()
+	return cfg.BaseURL != "" && cfg.AdminToken != ""
 }
 
 type apiEnvelope[T any] struct {
@@ -51,21 +85,37 @@ type PageData[T any] struct {
 }
 
 type User struct {
-	ID           int    `json:"id"`
-	Username     string `json:"username"`
-	DisplayName  string `json:"display_name"`
-	Role         int    `json:"role"`
-	Status       int    `json:"status"`
-	Email        string `json:"email"`
-	GitHubID     string `json:"github_id"`
-	Quota        int    `json:"quota"`
-	UsedQuota    int    `json:"used_quota"`
-	RequestCount int    `json:"request_count"`
-	Group        string `json:"group"`
-	InviterID    int    `json:"inviter_id"`
-	Remark       string `json:"remark"`
-	CreatedAt    int64  `json:"created_at"`
-	LastLoginAt  int64  `json:"last_login_at"`
+	ID           int             `json:"id"`
+	Username     string          `json:"username"`
+	DisplayName  string          `json:"display_name"`
+	Role         int             `json:"role"`
+	Status       int             `json:"status"`
+	Email        string          `json:"email"`
+	GitHubID     string          `json:"github_id"`
+	Quota        int             `json:"quota"`
+	UsedQuota    int             `json:"used_quota"`
+	RequestCount int             `json:"request_count"`
+	Group        string          `json:"group"`
+	InviterID    int             `json:"inviter_id"`
+	Remark       string          `json:"remark"`
+	CreatedAt    int64           `json:"created_at"`
+	LastLoginAt  int64           `json:"last_login_at"`
+	DeletedAt    json.RawMessage `json:"DeletedAt"`
+}
+
+func (u User) IsDeleted() bool {
+	raw := strings.TrimSpace(string(u.DeletedAt))
+	if raw == "" || raw == "null" || raw == `""` {
+		return false
+	}
+	// GORM DeletedAt marshals as RFC3339 string or {"Time":"...","Valid":true}
+	var obj struct {
+		Valid bool `json:"Valid"`
+	}
+	if json.Unmarshal(u.DeletedAt, &obj) == nil {
+		return obj.Valid
+	}
+	return true
 }
 
 type AuditLog struct {
@@ -150,20 +200,15 @@ type PerformanceStats struct {
 }
 
 type SystemInstance struct {
-	NodeName   string         `json:"node_name"`
-	Status     string         `json:"status"`
-	StartedAt  int64          `json:"started_at"`
-	LastSeenAt int64          `json:"last_seen_at"`
-	Info       map[string]any `json:"info"`
-}
-
-func (c *Client) Configured() bool {
-	cfg := c.sm.Get().NewAPI
-	return cfg.BaseURL != "" && cfg.AdminToken != ""
+	NodeName   string          `json:"node_name"`
+	Status     string          `json:"status"`
+	StartedAt  int64           `json:"started_at"`
+	LastSeenAt int64           `json:"last_seen_at"`
+	Info       json.RawMessage `json:"info"`
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) error {
-	cfg := c.sm.Get().NewAPI
+	cfg := c.connSettings()
 	if cfg.BaseURL == "" || cfg.AdminToken == "" {
 		return fmt.Errorf("new-api connection is not configured")
 	}
@@ -227,6 +272,9 @@ func (c *Client) PingStatus(ctx context.Context) error {
 }
 
 func (c *Client) ListUsers(ctx context.Context, page, pageSize int, sortBy, sortOrder string) (PageData[User], error) {
+	if pageSize <= 0 || pageSize > MaxPageSize {
+		pageSize = MaxPageSize
+	}
 	q := url.Values{}
 	q.Set("p", strconv.Itoa(page))
 	q.Set("page_size", strconv.Itoa(pageSize))
@@ -258,6 +306,9 @@ func (c *Client) GetUser(ctx context.Context, id int) (User, error) {
 }
 
 func (c *Client) ListAuditLogs(ctx context.Context, username string, page, pageSize int) (PageData[AuditLog], error) {
+	if pageSize <= 0 || pageSize > MaxPageSize {
+		pageSize = MaxPageSize
+	}
 	q := url.Values{}
 	q.Set("p", strconv.Itoa(page))
 	q.Set("page_size", strconv.Itoa(pageSize))
@@ -288,8 +339,8 @@ func (c *Client) ListLogs(ctx context.Context, lq LogQuery) (PageData[UsageLog],
 	if lq.Page <= 0 {
 		lq.Page = 1
 	}
-	if lq.PageSize <= 0 {
-		lq.PageSize = 100
+	if lq.PageSize <= 0 || lq.PageSize > MaxPageSize {
+		lq.PageSize = MaxPageSize
 	}
 	q.Set("p", strconv.Itoa(lq.Page))
 	q.Set("page_size", strconv.Itoa(lq.PageSize))
@@ -315,7 +366,31 @@ func (c *Client) ListLogs(ctx context.Context, lq LogQuery) (PageData[UsageLog],
 	return env.Data, nil
 }
 
+// ListLogsBounded paginates up to maxPages. Returns truncated=true if more rows exist.
+func (c *Client) ListLogsBounded(ctx context.Context, lq LogQuery, maxPages int) ([]UsageLog, bool, error) {
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	lq.PageSize = MaxPageSize
+	var all []UsageLog
+	for p := 1; p <= maxPages; p++ {
+		lq.Page = p
+		page, err := c.ListLogs(ctx, lq)
+		if err != nil {
+			return nil, false, err
+		}
+		all = append(all, page.Items...)
+		if len(page.Items) < MaxPageSize || len(all) >= page.Total {
+			return all, false, nil
+		}
+	}
+	return all, true, nil
+}
+
 func (c *Client) ListTopUps(ctx context.Context, page, pageSize int, keyword string) (PageData[TopUp], error) {
+	if pageSize <= 0 || pageSize > MaxPageSize {
+		pageSize = MaxPageSize
+	}
 	q := url.Values{}
 	q.Set("p", strconv.Itoa(page))
 	q.Set("page_size", strconv.Itoa(pageSize))
@@ -349,29 +424,43 @@ func (c *Client) AdjustUserQuota(ctx context.Context, userID int, mode string, v
 	return nil
 }
 
-func (c *Client) UpdateUserRemark(ctx context.Context, user User, remark string) error {
+func (c *Client) UpdateUserRemark(ctx context.Context, userID int, remark string) error {
+	// Fetch fresh user record immediately before PUT to minimize race with concurrent edits.
+	u, err := c.GetUser(ctx, userID)
+	if err != nil {
+		return err
+	}
 	if len(remark) > 250 {
 		remark = remark[:250]
 	}
+	finalRemark := remark
+	if u.Remark != "" && !strings.Contains(u.Remark, "[copilot-risk]") {
+		finalRemark = u.Remark + " | " + remark
+		if len(finalRemark) > 250 {
+			finalRemark = finalRemark[:250]
+		}
+	}
 	payload := map[string]any{
-		"id":           user.ID,
-		"username":     user.Username,
-		"display_name": user.DisplayName,
-		"email":        user.Email,
-		"group":        user.Group,
-		"remark":       remark,
+		"id":           u.ID,
+		"username":     u.Username,
+		"display_name": u.DisplayName,
+		"group":        u.Group,
+		"remark":       finalRemark,
 	}
 	var env apiEnvelope[any]
 	if err := c.doJSON(ctx, http.MethodPut, "/api/user/", nil, payload, &env); err != nil {
 		return err
 	}
 	if !env.Success {
-		return fmt.Errorf("update user %d remark: %s", user.ID, env.Message)
+		return fmt.Errorf("update user %d remark: %s", userID, env.Message)
 	}
 	return nil
 }
 
 func (c *Client) ListChannels(ctx context.Context, page, pageSize int) (PageData[Channel], error) {
+	if pageSize <= 0 || pageSize > MaxPageSize {
+		pageSize = MaxPageSize
+	}
 	q := url.Values{}
 	q.Set("p", strconv.Itoa(page))
 	q.Set("page_size", strconv.Itoa(pageSize))
@@ -384,6 +473,21 @@ func (c *Client) ListChannels(ctx context.Context, page, pageSize int) (PageData
 		return PageData[Channel]{}, fmt.Errorf("list channels: %s", env.Message)
 	}
 	return env.Data, nil
+}
+
+func (c *Client) ListAllEnabledChannels(ctx context.Context) ([]Channel, error) {
+	var all []Channel
+	for p := 1; p <= 20; p++ {
+		page, err := c.ListChannels(ctx, p, MaxPageSize)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if len(page.Items) < MaxPageSize || len(all) >= page.Total {
+			break
+		}
+	}
+	return all, nil
 }
 
 type BalanceUpdateResult struct {

@@ -25,7 +25,20 @@ func New(store *db.Store, sm *settings.Manager, r *risk.Service, m *monitor.Serv
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	go s.runLoop(ctx, "risk", func() time.Duration {
+	// Stagger initial runs so startup does not burst all upstream jobs at once.
+	go s.runLoop(ctx, "monitor", 3*time.Second, func() time.Duration {
+		sec := s.sm.Get().Monitor.IntervalSec
+		if sec < 20 {
+			sec = 20
+		}
+		return time.Duration(sec) * time.Second
+	}, func(c context.Context) {
+		if _, err := s.monitor.CheckOnce(c); err != nil {
+			log.Printf("[scheduler:monitor] %v", err)
+		}
+	})
+
+	go s.runLoop(ctx, "risk", 15*time.Second, func() time.Duration {
 		sec := s.sm.Get().Risk.ScanIntervalSec
 		if sec < 30 {
 			sec = 30
@@ -40,19 +53,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		}
 	})
 
-	go s.runLoop(ctx, "monitor", func() time.Duration {
-		sec := s.sm.Get().Monitor.IntervalSec
-		if sec < 20 {
-			sec = 20
-		}
-		return time.Duration(sec) * time.Second
-	}, func(c context.Context) {
-		if _, err := s.monitor.CheckOnce(c); err != nil {
-			log.Printf("[scheduler:monitor] %v", err)
-		}
-	})
-
-	go s.runLoop(ctx, "balance", func() time.Duration {
+	go s.runLoop(ctx, "balance", 30*time.Second, func() time.Duration {
 		min := s.sm.Get().Balance.IntervalMin
 		if min < 5 {
 			min = 5
@@ -68,7 +69,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	})
 
 	// Daily data retention cleanup (keep 90 days of snapshots & alerts).
-	go s.runLoop(ctx, "cleanup", func() time.Duration {
+	go s.runLoop(ctx, "cleanup", 45*time.Second, func() time.Duration {
 		return 24 * time.Hour
 	}, func(_ context.Context) {
 		cutoff := time.Now().Unix() - 90*86400
@@ -78,16 +79,16 @@ func (s *Scheduler) Start(ctx context.Context) {
 	})
 }
 
-func (s *Scheduler) runLoop(ctx context.Context, name string, intervalFn func() time.Duration, job func(context.Context)) {
+func (s *Scheduler) runLoop(ctx context.Context, name string, startDelay time.Duration, intervalFn func() time.Duration, job func(context.Context)) {
 	// Small staggered startup delay so HTTP server starts immediately.
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(3 * time.Second):
+	case <-time.After(startDelay):
 	}
 
 	for {
-		jobCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		jobCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		job(jobCtx)
 		cancel()
 

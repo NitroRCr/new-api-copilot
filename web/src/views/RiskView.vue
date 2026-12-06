@@ -55,7 +55,7 @@ async function syncDisabled() {
     let totalScanned = 0
     let totalFailed = 0
     let truncated = false
-    for (let round = 0; round < 5; round++) {
+    for (let round = 0; round < 15; round++) {
       const res = await api('/api/risk/sync-disabled', {
         method: 'POST',
         body: JSON.stringify({ start_page: startPage }),

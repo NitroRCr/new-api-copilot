@@ -241,7 +241,7 @@ type SyncDisabledResult struct {
 	NextPage  int  `json:"next_page"`
 }
 
-// SyncDisabledUsers scans upstream users starting from startPage (1-indexed, up to 100 pages per call)
+// SyncDisabledUsers scans upstream users starting from startPage (1-indexed, up to 20 pages per call)
 // and records already-disabled accounts as acted/abuse so their features participate in relation graphs.
 func (s *Service) SyncDisabledUsers(ctx context.Context, startPage int) (SyncDisabledResult, error) {
 	api := s.api.Pin()
@@ -252,7 +252,7 @@ func (s *Service) SyncDisabledUsers(ctx context.Context, startPage int) (SyncDis
 		startPage = 1
 	}
 
-	const maxPagesPerCall = 100
+	const maxPagesPerCall = 20
 	var res SyncDisabledResult
 	endPage := startPage + maxPagesPerCall - 1
 

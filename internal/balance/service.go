@@ -105,10 +105,8 @@ func (s *Service) CheckOnce(ctx context.Context) (int, error) {
 		burnRate, rawHoursLeft := s.estimateRunway(ch.ID, res.Balance, cfg.BurnRateWindowHours)
 		s.checkThresholds(ch.ID, ch.Name, res.Balance, burnRate, rawHoursLeft, chCfg, cfg)
 
-		select {
-		case <-ctx.Done():
-			return checked, ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		if err := ctx.Err(); err != nil {
+			return checked, err
 		}
 	}
 	return checked, nil

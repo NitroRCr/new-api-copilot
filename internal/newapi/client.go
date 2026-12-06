@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"new-api-copilot/internal/settings"
@@ -28,18 +30,132 @@ const (
 	UserStatusDisabled = 2
 
 	MaxPageSize = 100
+
+	// Defaults aligned with new-api's GlobalAPIRateLimit (360 req / 180s = 2 req/s per IP).
+	// Keep sustained pace at 1.5 req/s (667ms interval) with a small burst so multi-page queries
+	// and concurrent schedulers leave headroom for human dashboard traffic on the same IP.
+	defaultMinInterval      = 667 * time.Millisecond
+	defaultBurst            = 3
+	defaultMaxRetry429      = 3
+	defaultBaseRetryBackoff = 2 * time.Second
+	defaultMaxRetryBackoff  = 30 * time.Second
+	defaultMaxCooldown      = 30 * time.Second
 )
 
+// rateLimiter enforces a shared token-bucket pace plus a global cooldown deadline
+// whenever upstream responds with HTTP 429.
+type rateLimiter struct {
+	mu            sync.Mutex
+	interval      time.Duration
+	burst         float64
+	tokens        float64
+	lastRefill    time.Time
+	cooldownUntil time.Time
+}
+
+func newRateLimiter(interval time.Duration, burst int) *rateLimiter {
+	if interval <= 0 {
+		return nil
+	}
+	if burst < 1 {
+		burst = 1
+	}
+	return &rateLimiter{
+		interval:   interval,
+		burst:      float64(burst),
+		tokens:     float64(burst),
+		lastRefill: time.Now(),
+	}
+}
+
+func (l *rateLimiter) Wait(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		now := time.Now()
+		if now.Before(l.cooldownUntil) {
+			wait := time.Until(l.cooldownUntil)
+			l.mu.Unlock()
+			if err := sleepCtx(ctx, wait); err != nil {
+				return err
+			}
+			continue
+		}
+		if elapsed := now.Sub(l.lastRefill); elapsed > 0 {
+			l.tokens += float64(elapsed) / float64(l.interval)
+			if l.tokens > l.burst {
+				l.tokens = l.burst
+			}
+			l.lastRefill = now
+		}
+		if l.tokens >= 1 {
+			l.tokens -= 1
+			l.mu.Unlock()
+			return nil
+		}
+		need := 1 - l.tokens
+		wait := time.Duration(need * float64(l.interval))
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		l.mu.Unlock()
+		if err := sleepCtx(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+// Penalize pauses all callers sharing this limiter until at least now+d and drains burst tokens.
+func (l *rateLimiter) Penalize(d time.Duration) {
+	if l == nil || d <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	until := time.Now().Add(d)
+	if until.After(l.cooldownUntil) {
+		l.cooldownUntil = until
+	}
+	l.tokens = 0
+	l.lastRefill = l.cooldownUntil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 type Client struct {
-	http   *http.Client
-	sm     *settings.Manager
-	pinned *settings.NewAPISettings
+	http             *http.Client
+	sm               *settings.Manager
+	pinned           *settings.NewAPISettings
+	limiter          *rateLimiter
+	maxRetry429      int
+	baseRetryBackoff time.Duration
+	maxRetryBackoff  time.Duration
+	maxCooldown      time.Duration
 }
 
 func NewClient(sm *settings.Manager) *Client {
 	return &Client{
-		http: newHTTPClient(),
-		sm:   sm,
+		http:             newHTTPClient(),
+		sm:               sm,
+		limiter:          newRateLimiter(defaultMinInterval, defaultBurst),
+		maxRetry429:      defaultMaxRetry429,
+		baseRetryBackoff: defaultBaseRetryBackoff,
+		maxRetryBackoff:  defaultMaxRetryBackoff,
+		maxCooldown:      defaultMaxCooldown,
 	}
 }
 
@@ -48,9 +164,20 @@ func NewPinnedClient(cfg settings.NewAPISettings) *Client {
 	c := cfg
 	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	return &Client{
-		http:   newHTTPClient(),
-		pinned: &c,
+		http:             newHTTPClient(),
+		pinned:           &c,
+		limiter:          newRateLimiter(defaultMinInterval, defaultBurst),
+		maxRetry429:      defaultMaxRetry429,
+		baseRetryBackoff: defaultBaseRetryBackoff,
+		maxRetryBackoff:  defaultMaxRetryBackoff,
+		maxCooldown:      defaultMaxCooldown,
 	}
+}
+
+// SetRateLimit overrides the client's pacing interval and burst (mainly for tests or custom tuning).
+// Passing interval <= 0 disables client-side pacing.
+func (c *Client) SetRateLimit(interval time.Duration, burst int) {
+	c.limiter = newRateLimiter(interval, burst)
 }
 
 func newHTTPClient() *http.Client {
@@ -69,12 +196,18 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// Pin returns a shallow client pinned to the current settings snapshot for one job.
+// Pin returns a shallow client pinned to the current settings snapshot for one job,
+// sharing the parent HTTP client and rate limiter so concurrent jobs stay within the same upstream budget.
 func (c *Client) Pin() *Client {
 	cfg := c.connSettings()
 	return &Client{
-		http:   c.http,
-		pinned: &cfg,
+		http:             c.http,
+		pinned:           &cfg,
+		limiter:          c.limiter,
+		maxRetry429:      c.maxRetry429,
+		baseRetryBackoff: c.baseRetryBackoff,
+		maxRetryBackoff:  c.maxRetryBackoff,
+		maxCooldown:      c.maxCooldown,
 	}
 }
 
@@ -241,46 +374,132 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		fullURL += "?" + query.Encode()
 	}
 
-	var reqBody io.Reader
+	var rawBody []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var err error
+		rawBody, err = json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("marshal request: %w", err)
 		}
-		reqBody = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
-	if cfg.AdminUserID > 0 {
-		req.Header.Set("New-Api-User", strconv.Itoa(cfg.AdminUserID))
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	maxAttempts := 1
+	if method == http.MethodGet && c.maxRetry429 > 0 {
+		maxAttempts += c.maxRetry429
 	}
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
-	}
-	if out != nil {
-		if err := json.Unmarshal(respBytes, out); err != nil {
-			return fmt.Errorf("decode new-api %s %s: %w", method, path, err)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return err
 		}
+
+		var reqBody io.Reader
+		if rawBody != nil {
+			reqBody = bytes.NewReader(rawBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		if cfg.AdminUserID > 0 {
+			req.Header.Set("New-Api-User", strconv.Itoa(cfg.AdminUserID))
+		}
+		if rawBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return err
+		}
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			delay := c.retryAfterDelay(resp.Header.Get("Retry-After"), attempt)
+			c.limiter.Penalize(delay)
+			if attempt+1 < maxAttempts {
+				if err := sleepCtx(ctx, delay); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		}
+		if out != nil {
+			if err := json.Unmarshal(respBytes, out); err != nil {
+				return fmt.Errorf("decode new-api %s %s: %w", method, path, err)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("new-api %s %s exhausted retries", method, path)
+}
+
+func (c *Client) retryAfterDelay(headerVal string, attempt int) time.Duration {
+	maxWait := c.maxRetryBackoff
+	if maxWait <= 0 {
+		maxWait = defaultMaxRetryBackoff
+	}
+	maxCool := c.maxCooldown
+	if maxCool <= 0 {
+		maxCool = defaultMaxCooldown
+	}
+	if maxCool < maxWait {
+		maxWait = maxCool
+	}
+
+	if d, ok := parseRetryAfter(headerVal); ok && d > 0 {
+		if d > maxWait {
+			return maxWait
+		}
+		return d
+	}
+
+	base := c.baseRetryBackoff
+	if base <= 0 {
+		base = defaultBaseRetryBackoff
+	}
+	wait := base << attempt
+	if wait <= 0 || wait > maxWait {
+		wait = maxWait
+	}
+	// Add up to 25% jitter so concurrent callers don't synchronize retries.
+	jitter := time.Duration(rand.Int64N(int64(wait/4) + 1))
+	wait += jitter
+	if wait > maxWait {
+		wait = maxWait
+	}
+	return wait
+}
+
+func parseRetryAfter(val string) (time.Duration, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0, false
+		}
+		return d, true
+	}
+	return 0, false
 }
 
 func (c *Client) PingStatus(ctx context.Context) error {

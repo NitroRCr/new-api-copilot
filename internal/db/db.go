@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS risk_cases (
 	features_json TEXT NOT NULL DEFAULT '{}',
 	relations_json TEXT NOT NULL DEFAULT '{}',
 	llm_raw TEXT NOT NULL DEFAULT '',
+	llm_status TEXT NOT NULL DEFAULT '',
+	llm_error TEXT NOT NULL DEFAULT '',
 	whitelisted INTEGER NOT NULL DEFAULT 0,
 	reverted INTEGER NOT NULL DEFAULT 0,
 	evaluated_at INTEGER NOT NULL DEFAULT 0,
@@ -198,6 +200,8 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
 		`ALTER TABLE channel_configs ADD COLUMN last_poll_status TEXT NOT NULL DEFAULT 'ok'`,
 		`ALTER TABLE channel_configs ADD COLUMN last_poll_error TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE channel_configs ADD COLUMN last_poll_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE risk_cases ADD COLUMN llm_status TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE risk_cases ADD COLUMN llm_error TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alters {
 		if _, err := s.DB.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
@@ -230,6 +234,24 @@ func (s *Store) SetSetting(key string, value any) error {
 		key, string(raw), time.Now().Unix(),
 	)
 	return err
+}
+
+// SetSettingIfAbsent inserts a setting only if the key does not already exist.
+// Returns true if inserted, false if an existing value was preserved.
+func (s *Store) SetSettingIfAbsent(key string, value any) (bool, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.DB.Exec(
+		`INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES(?, ?, ?)`,
+		key, string(raw), time.Now().Unix(),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // EnsureSecret returns an existing persisted random secret or generates and stores one.

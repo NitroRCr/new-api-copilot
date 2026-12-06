@@ -48,6 +48,59 @@ type caseMeta struct {
 	whitelisted bool
 	status      string
 	verdict     string
+	actionTaken string
+}
+
+const baselineUserIDKey = "risk_baseline_user_id"
+
+func (s *Service) GetBaselineUserID() (int, bool, error) {
+	var id int
+	found, err := s.store.GetSetting(baselineUserIDKey, &id)
+	return id, found, err
+}
+
+func (s *Service) SetBaselineUserID(id int) error {
+	if id < 0 {
+		return fmt.Errorf("baseline user_id must be >= 0")
+	}
+	return s.store.SetSetting(baselineUserIDKey, id)
+}
+
+func (s *Service) ResetBaselineToLatest(ctx context.Context) (int, error) {
+	api := s.api.Pin()
+	if !api.Configured() {
+		return 0, fmt.Errorf("new-api connection is not configured")
+	}
+	return s.initBaselineWithClient(ctx, api, true)
+}
+
+func (s *Service) initBaselineWithClient(ctx context.Context, api *newapi.Client, overwrite bool) (int, error) {
+	page, err := api.ListUsers(ctx, 1, 1, "id", "desc")
+	if err != nil {
+		return 0, fmt.Errorf("fetch latest user id: %w", err)
+	}
+	latestID := 0
+	if len(page.Items) > 0 {
+		latestID = page.Items[0].ID
+	}
+	if overwrite {
+		if err := s.store.SetSetting(baselineUserIDKey, latestID); err != nil {
+			return 0, err
+		}
+		return latestID, nil
+	}
+	inserted, err := s.store.SetSettingIfAbsent(baselineUserIDKey, latestID)
+	if err != nil {
+		return 0, err
+	}
+	if !inserted {
+		existing, _, err := s.GetBaselineUserID()
+		if err != nil {
+			return 0, err
+		}
+		return existing, nil
+	}
+	return latestID, nil
 }
 
 func (s *Service) ScanOnce(ctx context.Context) (int, error) {
@@ -57,12 +110,29 @@ func (s *Service) ScanOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
+	baselineID := 0
+	if cfg.OnlyNewUsers {
+		id, found, err := s.GetBaselineUserID()
+		if err != nil {
+			return 0, fmt.Errorf("load baseline user id: %w", err)
+		}
+		if !found {
+			latestID, err := s.initBaselineWithClient(ctx, api, false)
+			if err != nil {
+				return 0, err
+			}
+			log.Printf("[risk] initialized baseline user_id=%d; skipping existing users", latestID)
+			return 0, nil
+		}
+		baselineID = id
+	}
+
 	now := time.Now().Unix()
 	maxAgeSec := int64(cfg.MaxUserAgeDays) * 86400
 	processed := 0
 	seen := make(map[int]struct{})
 
-	// 1. Paginate through newest users within MaxUserAgeDays.
+	// 1. Paginate through newest users above baseline and within MaxUserAgeDays.
 	for pageNum := 1; pageNum <= 10; pageNum++ {
 		page, err := api.ListUsers(ctx, pageNum, newapi.MaxPageSize, "id", "desc")
 		if err != nil {
@@ -70,6 +140,10 @@ func (s *Service) ScanOnce(ctx context.Context) (int, error) {
 		}
 		reachedOld := false
 		for _, u := range page.Items {
+			if cfg.OnlyNewUsers && u.ID <= baselineID {
+				reachedOld = true
+				break
+			}
 			seen[u.ID] = struct{}{}
 			if u.Role >= 10 || u.IsDeleted() {
 				continue
@@ -83,7 +157,23 @@ func (s *Service) ScanOnce(ctx context.Context) (int, error) {
 			if err != nil {
 				return processed, err
 			}
-			if meta.whitelisted || meta.status == "acted" || meta.status == "dismissed" {
+			if meta.whitelisted || meta.status == "acted" {
+				continue
+			}
+
+			if u.IsDisabled() {
+				archived, err := s.recordDisabledUser(ctx, api, u)
+				if err != nil {
+					log.Printf("[risk] record disabled user %d (%s) failed: %v", u.ID, u.Username, err)
+					continue
+				}
+				if archived {
+					processed++
+				}
+				continue
+			}
+
+			if meta.status == "dismissed" {
 				continue
 			}
 
@@ -107,15 +197,29 @@ func (s *Service) ScanOnce(ctx context.Context) (int, error) {
 		}
 	}
 
-	// 2. Revisit phase-1 users still within MaxUserAgeDays who may have fallen past page 1.
-	phase1IDs, err := s.listPendingPhase2Users(now-maxAgeSec, 50)
+	// 2. Revisit phase-1 users still within MaxUserAgeDays (and above baseline) who may have fallen past page 1.
+	phase1IDs, err := s.listPendingPhase2Users(now-maxAgeSec, baselineID, 50)
 	if err == nil {
 		for _, uid := range phase1IDs {
 			if _, ok := seen[uid]; ok {
 				continue
 			}
 			u, err := api.GetUser(ctx, uid)
-			if err != nil || u.Role >= 10 || u.IsDeleted() || u.RequestCount == 0 {
+			if err != nil || u.Role >= 10 || u.IsDeleted() {
+				continue
+			}
+			if u.IsDisabled() {
+				archived, err := s.recordDisabledUser(ctx, api, u)
+				if err != nil {
+					log.Printf("[risk] phase-2 record disabled user %d failed: %v", uid, err)
+					continue
+				}
+				if archived {
+					processed++
+				}
+				continue
+			}
+			if u.RequestCount == 0 {
 				continue
 			}
 			if err := s.evaluateUser(ctx, api, u, 2, true); err != nil {
@@ -127,6 +231,164 @@ func (s *Service) ScanOnce(ctx context.Context) (int, error) {
 	}
 
 	return processed, nil
+}
+
+type SyncDisabledResult struct {
+	Synced    int  `json:"synced"`
+	Scanned   int  `json:"scanned"`
+	Failed    int  `json:"failed"`
+	Truncated bool `json:"truncated"`
+	NextPage  int  `json:"next_page"`
+}
+
+// SyncDisabledUsers scans upstream users starting from startPage (1-indexed, up to 100 pages per call)
+// and records already-disabled accounts as acted/abuse so their features participate in relation graphs.
+func (s *Service) SyncDisabledUsers(ctx context.Context, startPage int) (SyncDisabledResult, error) {
+	api := s.api.Pin()
+	if !api.Configured() {
+		return SyncDisabledResult{}, fmt.Errorf("new-api connection is not configured")
+	}
+	if startPage < 1 {
+		startPage = 1
+	}
+
+	const maxPagesPerCall = 100
+	var res SyncDisabledResult
+	endPage := startPage + maxPagesPerCall - 1
+
+	for pageNum := startPage; pageNum <= endPage; pageNum++ {
+		page, err := api.ListUsers(ctx, pageNum, newapi.MaxPageSize, "id", "desc")
+		if err != nil {
+			return res, fmt.Errorf("list users page %d: %w", pageNum, err)
+		}
+		for _, u := range page.Items {
+			res.Scanned++
+			if u.Role >= 10 || u.IsDeleted() || !u.IsDisabled() {
+				continue
+			}
+			meta, err := s.getCaseMeta(u.ID)
+			if err != nil {
+				return res, err
+			}
+			if meta.whitelisted || meta.status == "acted" {
+				continue
+			}
+			archived, err := s.recordDisabledUser(ctx, api, u)
+			if err != nil {
+				res.Failed++
+				log.Printf("[risk] sync disabled user %d (%s) failed: %v", u.ID, u.Username, err)
+				continue
+			}
+			if archived {
+				res.Synced++
+			}
+		}
+		if len(page.Items) < newapi.MaxPageSize || (page.Total > 0 && pageNum*newapi.MaxPageSize >= page.Total) {
+			return res, nil
+		}
+		if pageNum == endPage {
+			res.Truncated = true
+			res.NextPage = pageNum + 1
+		}
+	}
+	return res, nil
+}
+
+func (s *Service) recordDisabledUser(ctx context.Context, api *newapi.Client, u newapi.User) (bool, error) {
+	if u.Role >= 10 || u.IsDeleted() {
+		return false, fmt.Errorf("cannot archive admin or deleted user %d", u.ID)
+	}
+
+	auditsPage, err := api.ListAuditLogs(ctx, u.Username, 1, 50)
+	if err != nil {
+		return false, fmt.Errorf("fetch audit logs for disabled user %d: %w", u.ID, err)
+	}
+	logsPage, err := api.ListLogs(ctx, newapi.LogQuery{Username: u.Username, Page: 1, PageSize: 50})
+	if err != nil {
+		return false, fmt.Errorf("fetch usage logs for disabled user %d: %w", u.ID, err)
+	}
+
+	ownedAudits := make([]newapi.AuditLog, 0, len(auditsPage.Items))
+	for _, a := range auditsPage.Items {
+		if a.UserID == 0 || a.UserID == u.ID {
+			ownedAudits = append(ownedAudits, a)
+		}
+	}
+	ownedLogs := make([]newapi.UsageLog, 0, len(logsPage.Items))
+	for _, l := range logsPage.Items {
+		if l.UserID == 0 || l.UserID == u.ID {
+			ownedLogs = append(ownedLogs, l)
+		}
+	}
+
+	// Skip GitHub API calls when archiving disabled users to avoid rate limits.
+	features := ExtractFeatures(ctx, s.store, u, ownedAudits, ownedLogs, "", false)
+	relations := s.findRelations(u.ID, features)
+	ruleScore := ScoreRules(&features, relations)
+
+	now := time.Now().Unix()
+	reasonsJSON, _ := json.Marshal([]string{"上游已禁用账号（已归入已处置并纳入关联图谱）"})
+	featuresJSON, _ := json.Marshal(features)
+	relationsJSON, _ := json.Marshal(relations)
+
+	tx, err := s.store.DB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	// Never overwrite a case that has an in-flight, ambiguous, or unreverted committed Copilot quota action.
+	var activeActions int
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM risk_actions
+		WHERE user_id = ?
+		  AND (status IN ('pending', 'unknown') OR (status = 'committed' AND reverted = 0))`,
+		u.ID,
+	).Scan(&activeActions); err != nil {
+		return false, err
+	}
+	if activeActions > 0 {
+		return false, nil
+	}
+
+	res, err := tx.Exec(`
+		INSERT INTO risk_cases(
+			user_id, username, display_name, email, normalized_email, github_id, user_created_at,
+			quota_before, used_quota, request_count, phase, rule_score, risk_score, confidence,
+			verdict, status, action_taken, dry_run, reasons_json, features_json, relations_json,
+			llm_raw, llm_status, llm_error, evaluated_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id) DO UPDATE SET
+			username=excluded.username, display_name=excluded.display_name, email=excluded.email,
+			normalized_email=excluded.normalized_email, github_id=excluded.github_id,
+			quota_before=excluded.quota_before, used_quota=excluded.used_quota, request_count=excluded.request_count,
+			phase=excluded.phase, rule_score=excluded.rule_score, risk_score=excluded.risk_score,
+			confidence=excluded.confidence, verdict=excluded.verdict, status=excluded.status,
+			action_taken=excluded.action_taken, dry_run=excluded.dry_run, reasons_json=excluded.reasons_json,
+			features_json=excluded.features_json, relations_json=excluded.relations_json,
+			llm_raw=excluded.llm_raw, llm_status=excluded.llm_status, llm_error=excluded.llm_error,
+			evaluated_at=excluded.evaluated_at, updated_at=excluded.updated_at
+		WHERE risk_cases.whitelisted = 0 AND risk_cases.status != 'acted'`,
+		u.ID, u.Username, u.DisplayName, u.Email, features.NormalizedEmail, u.GitHubID, u.CreatedAt,
+		u.Quota, u.UsedQuota, u.RequestCount, 2, ruleScore, -1, 0.0,
+		"abuse", "acted", "upstream_disabled", 0, string(reasonsJSON), string(featuresJSON), string(relationsJSON),
+		"", "skipped", "", now, now,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+
+	if err := indexFeaturesTx(tx, u.ID, features, now); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // EvaluateUserByID performs analysis-only reevaluation; it never triggers automatic quota zeroing.
@@ -146,8 +408,15 @@ func (s *Service) EvaluateUserByID(ctx context.Context, userID int) error {
 	if err != nil {
 		return err
 	}
+	if u.Role >= 10 {
+		return fmt.Errorf("user %d is an admin", userID)
+	}
 	if u.IsDeleted() {
 		return fmt.Errorf("user %d is deleted", userID)
+	}
+	if u.IsDisabled() {
+		_, err := s.recordDisabledUser(ctx, api, u)
+		return err
 	}
 	return s.evaluateUser(ctx, api, u, 2, false)
 }
@@ -185,23 +454,29 @@ func (s *Service) evaluateUser(ctx context.Context, api *newapi.Client, u newapi
 	ruleScore := ScoreRules(&features, relations)
 
 	verdict := parsedVerdict{
-		RiskScore:  ruleScore,
+		RiskScore:  -1,
 		Verdict:    "clean",
-		Confidence: 0.6,
+		Confidence: 0,
 		Reasons:    features.RuleSignals,
 	}
 	llmRaw := ""
+	llmStatus := "skipped"
+	llmError := ""
 
 	if ruleScore >= cfg.RuleThreshold && s.llm.Configured() {
 		v, raw, err := s.judgeWithLLM(ctx, u, features, relations, ruleScore)
 		if err != nil {
 			log.Printf("[risk] llm judge failed for user %d: %v (routing to review)", u.ID, err)
-			if ruleScore >= cfg.SuspiciousThreshold {
-				verdict.Verdict = "suspicious"
-			}
+			llmStatus = "failed"
+			llmError = truncateStr(err.Error(), 500)
+			llmRaw = truncateStr(raw, 4096)
+			verdict.RiskScore = -1
+			verdict.Confidence = 0
+			verdict.Verdict = "suspicious"
 		} else {
+			llmStatus = "ok"
 			verdict = v
-			llmRaw = raw
+			llmRaw = truncateStr(raw, 4096)
 		}
 	} else if ruleScore >= cfg.SuspiciousThreshold {
 		verdict.Verdict = "suspicious"
@@ -214,9 +489,10 @@ func (s *Service) evaluateUser(ctx context.Context, api *newapi.Client, u newapi
 		dryRunFlag = 1
 	}
 
-	// Auto-action requires: explicit permission, complete evidence, at least 2 independent
-	// deterministic signals, rule score floor, and high-confidence LLM abuse verdict with reasons.
+	// Auto-action requires: explicit permission, complete evidence, successful LLM verdict,
+	// at least 2 independent deterministic signals, rule score floor, and high-confidence LLM abuse verdict.
 	meetsAuto := allowAutoAction &&
+		llmStatus == "ok" &&
 		verdict.Verdict == "abuse" &&
 		verdict.RiskScore >= cfg.AutoActionThreshold &&
 		verdict.Confidence >= cfg.AutoActionMinConfidence &&
@@ -239,6 +515,9 @@ func (s *Service) evaluateUser(ctx context.Context, api *newapi.Client, u newapi
 			status = resStatus
 			actionTaken = resAction
 		}
+	} else if llmStatus == "failed" {
+		status = "review"
+		actionTaken = "llm_failed"
 	} else if verdict.Verdict == "abuse" || verdict.Verdict == "suspicious" || verdict.RiskScore >= cfg.SuspiciousThreshold {
 		status = "review"
 		if !evidenceComplete {
@@ -257,8 +536,8 @@ func (s *Service) evaluateUser(ctx context.Context, api *newapi.Client, u newapi
 			user_id, username, display_name, email, normalized_email, github_id, user_created_at,
 			quota_before, used_quota, request_count, phase, rule_score, risk_score, confidence,
 			verdict, status, action_taken, dry_run, reasons_json, features_json, relations_json,
-			llm_raw, evaluated_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			llm_raw, llm_status, llm_error, evaluated_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id) DO UPDATE SET
 			username=excluded.username, display_name=excluded.display_name, email=excluded.email,
 			normalized_email=excluded.normalized_email, github_id=excluded.github_id,
@@ -267,12 +546,13 @@ func (s *Service) evaluateUser(ctx context.Context, api *newapi.Client, u newapi
 			confidence=excluded.confidence, verdict=excluded.verdict, status=excluded.status,
 			action_taken=excluded.action_taken, dry_run=excluded.dry_run, reasons_json=excluded.reasons_json,
 			features_json=excluded.features_json, relations_json=excluded.relations_json,
-			llm_raw=excluded.llm_raw, evaluated_at=excluded.evaluated_at, updated_at=excluded.updated_at
+			llm_raw=excluded.llm_raw, llm_status=excluded.llm_status, llm_error=excluded.llm_error,
+			evaluated_at=excluded.evaluated_at, updated_at=excluded.updated_at
 		WHERE risk_cases.whitelisted = 0 AND risk_cases.status NOT IN ('acted', 'dismissed')`,
 		u.ID, u.Username, u.DisplayName, u.Email, features.NormalizedEmail, u.GitHubID, u.CreatedAt,
 		u.Quota, u.UsedQuota, u.RequestCount, phase, ruleScore, verdict.RiskScore, verdict.Confidence,
 		verdict.Verdict, status, actionTaken, dryRunFlag, string(reasonsJSON), string(featuresJSON), string(relationsJSON),
-		llmRaw, now, now,
+		llmRaw, llmStatus, llmError, now, now,
 	)
 	return err
 }
@@ -566,6 +846,9 @@ func (s *Service) ManualAction(ctx context.Context, userID int, action, actor st
 		// concurrent revert requests or ambiguous timeouts can never double-refund.
 		actionID, quotaRemoved, err := s.claimRevertAction(userID, now)
 		if err != nil {
+			if meta.actionTaken == "upstream_disabled" {
+				return fmt.Errorf("user %d was disabled upstream and cannot be reverted by copilot", userID)
+			}
 			return err
 		}
 
@@ -667,9 +950,9 @@ func (s *Service) getCaseMeta(userID int) (caseMeta, error) {
 	var m caseMeta
 	var wl int
 	err := s.store.DB.QueryRow(
-		`SELECT phase, whitelisted, status, verdict FROM risk_cases WHERE user_id = ?`,
+		`SELECT phase, whitelisted, status, verdict, action_taken FROM risk_cases WHERE user_id = ?`,
 		userID,
-	).Scan(&m.phase, &wl, &m.status, &m.verdict)
+	).Scan(&m.phase, &wl, &m.status, &m.verdict, &m.actionTaken)
 	if err == sql.ErrNoRows {
 		return caseMeta{}, nil
 	}
@@ -681,12 +964,19 @@ func (s *Service) getCaseMeta(userID int) (caseMeta, error) {
 	return m, nil
 }
 
-func (s *Service) listPendingPhase2Users(minCreatedAt int64, limit int) ([]int, error) {
+func truncateStr(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+func (s *Service) listPendingPhase2Users(minCreatedAt int64, minUserID int, limit int) ([]int, error) {
 	rows, err := s.store.DB.Query(`
 		SELECT user_id FROM risk_cases
 		WHERE phase = 1 AND whitelisted = 0 AND status NOT IN ('acted', 'dismissed')
-		  AND user_created_at >= ?
-		ORDER BY evaluated_at ASC LIMIT ?`, minCreatedAt, limit)
+		  AND user_created_at >= ? AND user_id > ?
+		ORDER BY evaluated_at ASC LIMIT ?`, minCreatedAt, minUserID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -700,6 +990,38 @@ func (s *Service) listPendingPhase2Users(minCreatedAt int64, limit int) ([]int, 
 		}
 	}
 	return ids, rows.Err()
+}
+
+func indexFeaturesTx(tx *sql.Tx, userID int, f Features, now int64) error {
+	insert := func(ft, fv string) error {
+		if fv == "" {
+			return nil
+		}
+		_, err := tx.Exec(
+			`INSERT OR IGNORE INTO risk_feature_index(user_id, feature_type, feature_value, created_at) VALUES(?, ?, ?, ?)`,
+			userID, ft, fv, now,
+		)
+		return err
+	}
+	if err := insert("norm_email", f.NormalizedEmail); err != nil {
+		return err
+	}
+	for _, ip := range f.IPs {
+		if err := insert("ip", ip); err != nil {
+			return err
+		}
+	}
+	for _, sub := range f.Subnets {
+		if err := insert("subnet", sub); err != nil {
+			return err
+		}
+	}
+	for _, ua := range f.UserAgents {
+		if err := insert("ua", ua); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) indexFeatures(userID int, f Features) {

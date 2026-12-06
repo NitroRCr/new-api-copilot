@@ -48,6 +48,7 @@ type SMTPSettings struct {
 type RiskSettings struct {
 	Enabled                 bool    `json:"enabled"`
 	DryRun                  bool    `json:"dry_run"`
+	OnlyNewUsers            bool    `json:"only_new_users"`
 	ScanIntervalSec         int     `json:"scan_interval_sec"`
 	RuleThreshold           int     `json:"rule_threshold"`
 	AutoActionMinRuleScore  int     `json:"auto_action_min_rule_score"`
@@ -111,6 +112,7 @@ func Default(cfg *config.Config) AppSettings {
 		Risk: RiskSettings{
 			Enabled:                 true,
 			DryRun:                  true,
+			OnlyNewUsers:            true,
 			ScanIntervalSec:         120,
 			RuleThreshold:           25,
 			AutoActionMinRuleScore:  45,

@@ -237,3 +237,362 @@ func TestPaidUserProtectedByQuotaCeiling(t *testing.T) {
 		t.Fatalf("expected quota_exceeds_gift block, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestBaselineSkipsExistingUsersAndEvaluatesOnlyNew(t *testing.T) {
+	now := time.Now().Unix()
+	var users []map[string]any
+	users = []map[string]any{
+		{"id": 100, "username": "old100", "role": 1, "status": 1, "email": "old@example.com", "created_at": now - 60},
+		{"id": 99, "username": "old99", "role": 1, "status": 1, "email": "old99@example.com", "created_at": now - 120},
+	}
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": len(users), "items": users},
+			})
+		case "/api/audit", "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// First scan should initialize baseline=100 and evaluate 0 existing users.
+	n, err := svc.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("expected 0 evaluated on baseline init, got %d", n)
+	}
+	baseID, ok, err := svc.GetBaselineUserID()
+	if err != nil || !ok || baseID != 100 {
+		t.Fatalf("expected baseline=100, got id=%d ok=%v err=%v", baseID, ok, err)
+	}
+
+	// Add a new user #101; only #101 should be evaluated.
+	users = append([]map[string]any{
+		{"id": 101, "username": "new101", "role": 1, "status": 1, "email": "new101@example.com", "created_at": now},
+	}, users...)
+
+	n, err = svc.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 evaluated for new user, got %d", n)
+	}
+
+	var count int
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM risk_cases`).Scan(&count)
+	if count != 1 {
+		t.Fatalf("expected exactly 1 risk_case, got %d", count)
+	}
+	var uid int
+	var llmStatus string
+	var riskScore int
+	_ = store.DB.QueryRow(`SELECT user_id, llm_status, risk_score FROM risk_cases LIMIT 1`).Scan(&uid, &llmStatus, &riskScore)
+	if uid != 101 || llmStatus != "skipped" || riskScore != -1 {
+		t.Fatalf("unexpected case row: uid=%d llm_status=%q risk_score=%d", uid, llmStatus, riskScore)
+	}
+}
+
+func TestSyncDisabledUsersFeedsRelationsAndBlocksRevert(t *testing.T) {
+	now := time.Now().Unix()
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"page": 1, "page_size": 100, "total": 2,
+					"items": []map[string]any{
+						{"id": 20, "username": "banned20", "role": 1, "status": 2, "email": "abuse@example.com", "created_at": now - 3600},
+						{"id": 21, "username": "normal21", "role": 1, "status": 1, "email": "normal@example.com", "created_at": now - 3600},
+					},
+				},
+			})
+		case "/api/audit":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"page": 1, "page_size": 50, "total": 1,
+					"items": []map[string]any{
+						{"id": 1, "user_id": 20, "username": "banned20", "ip": "203.0.113.9", "user_agent": "bot-ua"},
+					},
+				},
+			})
+		case "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	syncRes, err := svc.SyncDisabledUsers(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("SyncDisabledUsers failed: %v", err)
+	}
+	if syncRes.Synced != 1 || syncRes.Scanned != 2 || syncRes.Failed != 0 || syncRes.Truncated {
+		t.Fatalf("expected synced=1 scanned=2 failed=0 truncated=false, got %+v", syncRes)
+	}
+
+	var status, verdict, actionTaken string
+	_ = store.DB.QueryRow(`SELECT status, verdict, action_taken FROM risk_cases WHERE user_id = 20`).Scan(&status, &verdict, &actionTaken)
+	if status != "acted" || verdict != "abuse" || actionTaken != "upstream_disabled" {
+		t.Fatalf("unexpected disabled user row: status=%q verdict=%q action=%q", status, verdict, actionTaken)
+	}
+
+	// Revert must be rejected for upstream_disabled cases.
+	if err := svc.ManualAction(context.Background(), 20, "revert", "admin:test"); err == nil {
+		t.Fatal("expected revert to fail for upstream_disabled case")
+	}
+
+	// New user sharing IP 203.0.113.9 should detect user 20 in SharedIPAbuse.
+	rel := svc.findRelations(22, Features{IPs: []string{"203.0.113.9"}, Subnets: []string{"203.0.113.0/24"}})
+	if len(rel.SharedIPAbuse) != 1 || rel.SharedIPAbuse[0] != 20 {
+		t.Fatalf("expected SharedIPAbuse=[20], got %+v", rel.SharedIPAbuse)
+	}
+}
+
+func TestLLMFailureRecordedClearlyAndRoutedToReview(t *testing.T) {
+	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream llm 502 bad gateway", http.StatusBadGateway)
+	}))
+	t.Cleanup(llmServer.Close)
+
+	now := time.Now().Unix()
+	svc, store, sm := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/30":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					// Disposable email gives rule_score=45 >= RuleThreshold(25), triggering LLM.
+					"id": 30, "username": "u30", "role": 1, "status": 1, "email": "foo@tempmail.com", "created_at": now,
+				},
+			})
+		case "/api/audit", "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	cfg := sm.Get()
+	cfg.LLM.BaseURL = llmServer.URL
+	cfg.LLM.APIKey = "sk-test"
+	cfg.LLM.Model = "test-model"
+	if err := sm.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.EvaluateUserByID(context.Background(), 30); err != nil {
+		t.Fatalf("EvaluateUserByID failed: %v", err)
+	}
+
+	var ruleScore, riskScore int
+	var status, verdict, actionTaken, llmStatus, llmError string
+	err := store.DB.QueryRow(`
+		SELECT rule_score, risk_score, status, verdict, action_taken, llm_status, llm_error
+		FROM risk_cases WHERE user_id = 30`,
+	).Scan(&ruleScore, &riskScore, &status, &verdict, &actionTaken, &llmStatus, &llmError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ruleScore != 45 || riskScore != -1 {
+		t.Fatalf("expected rule_score=45 risk_score=-1, got rule=%d risk=%d", ruleScore, riskScore)
+	}
+	if llmStatus != "failed" || llmError == "" {
+		t.Fatalf("expected llm_status=failed with non-empty llm_error, got status=%q err=%q", llmStatus, llmError)
+	}
+	if status != "review" || verdict != "suspicious" || actionTaken != "llm_failed" {
+		t.Fatalf("expected status=review verdict=suspicious action=llm_failed, got %q %q %q", status, verdict, actionTaken)
+	}
+}
+
+// Regression test for P0: disabled-user archive must never overwrite a user with an active/committed
+// unreverted Copilot quota action, so revert remains possible.
+func TestDisabledArchiveDoesNotClobberActiveCopilotAction(t *testing.T) {
+	now := time.Now().Unix()
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/audit", "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// Simulate an in-flight/committed quota deduction whose risk_cases row hasn't turned 'acted' yet.
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(77, 'u77', 'review', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_actions(user_id, username, action_type, actor, status, quota_removed, reverted, created_at)
+		VALUES(77, 'u77', 'auto_zero_quota', 'system:risk', 'committed', 250000, 0, ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archived, err := svc.recordDisabledUser(context.Background(), svc.api.Pin(), newapi.User{
+		ID: 77, Username: "u77", Role: 1, Status: newapi.UserStatusDisabled,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if archived {
+		t.Fatal("expected recordDisabledUser to skip user with unreverted committed action")
+	}
+
+	var status, actionTaken string
+	_ = store.DB.QueryRow(`SELECT status, action_taken FROM risk_cases WHERE user_id = 77`).Scan(&status, &actionTaken)
+	if status != "review" || actionTaken == "upstream_disabled" {
+		t.Fatalf("case should not be overwritten by upstream_disabled, got status=%q action=%q", status, actionTaken)
+	}
+}
+
+// Regression test for P1: phase-2 recheck must respect baseline_user_id and not evaluate old phase-1 cases.
+func TestPhase2RecheckRespectsBaseline(t *testing.T) {
+	now := time.Now().Unix()
+	var getUserCalledForOld bool
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}},
+			})
+		case "/api/user/50":
+			getUserCalledForOld = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"id": 50, "username": "old50", "role": 1, "status": 1, "request_count": 5, "created_at": now - 60},
+			})
+		case "/api/user/150":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"id": 150, "username": "new150", "role": 1, "status": 1, "request_count": 5, "created_at": now - 60},
+			})
+		case "/api/audit", "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	if err := svc.SetBaselineUserID(100); err != nil {
+		t.Fatal(err)
+	}
+	// Seed one phase-1 case below baseline (id=50) and one above baseline (id=150).
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, user_created_at, phase, status, verdict, evaluated_at, updated_at)
+		VALUES(50, 'old50', ?, 1, 'clean', 'clean', ?, ?),
+		      (150, 'new150', ?, 1, 'clean', 'clean', ?, ?)`,
+		now-60, now-60, now-60, now-60, now-60, now-60)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := svc.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce failed: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected only user 150 to be rechecked, got n=%d", n)
+	}
+	if getUserCalledForOld {
+		t.Fatal("phase-2 recheck must not touch user below baseline")
+	}
+}
+
+// Regression test for P1 & P2: transient evidence failure makes disabled archive retryable; admin users rejected.
+func TestDisabledArchiveFailureRetryableAndAdminRejected(t *testing.T) {
+	failLogs := true
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"page": 1, "page_size": 100, "total": 1,
+					"items": []map[string]any{
+						{"id": 88, "username": "banned88", "role": 1, "status": 2, "email": "b88@example.com"},
+					},
+				},
+			})
+		case "/api/audit":
+			if failLogs {
+				http.Error(w, "temporary error", http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		case "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 50, "total": 0, "items": []any{}},
+			})
+		case "/api/user/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"id": 1, "username": "root", "role": 100, "status": 2},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. Transient audit failure must not mark user 88 as acted.
+	res1, err := svc.SyncDisabledUsers(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+	if res1.Synced != 0 || res1.Failed != 1 {
+		t.Fatalf("expected synced=0 failed=1 on transient error, got %+v", res1)
+	}
+	var cnt int
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM risk_cases WHERE user_id = 88`).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("failed archive must not insert risk_cases row")
+	}
+
+	// 2. Retry succeeds once audit endpoint recovers.
+	failLogs = false
+	res2, err := svc.SyncDisabledUsers(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("retry sync failed: %v", err)
+	}
+	if res2.Synced != 1 || res2.Failed != 0 {
+		t.Fatalf("expected synced=1 failed=0 on retry, got %+v", res2)
+	}
+
+	// 3. EvaluateUserByID must reject disabled admin accounts.
+	if err := svc.EvaluateUserByID(context.Background(), 1); err == nil {
+		t.Fatal("expected EvaluateUserByID to reject admin user")
+	}
+}

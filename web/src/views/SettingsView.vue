@@ -182,6 +182,7 @@ onMounted(load)
         <div style="display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 14px">
           <label class="m3-switch"><input v-model="form.risk.enabled" type="checkbox" /><span>启用定时风控扫描</span></label>
           <label class="m3-switch"><input v-model="form.risk.dry_run" type="checkbox" /><span>观察模式 (Dry-Run，不自动扣零)</span></label>
+          <label class="m3-switch"><input v-model="form.risk.only_new_users" type="checkbox" /><span>仅判定接入后的新用户（跳过存量）</span></label>
           <label class="m3-switch"><input v-model="form.risk.update_remark" type="checkbox" /><span>清零时写入用户备注</span></label>
           <label class="m3-switch"><input v-model="form.risk.use_github_api" type="checkbox" /><span>调用 GitHub API 查注册时间</span></label>
         </div>

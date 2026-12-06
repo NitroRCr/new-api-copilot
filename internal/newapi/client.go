@@ -24,6 +24,9 @@ const (
 	LogTypeRefund  = 6
 	LogTypeLogin   = 7
 
+	UserStatusEnabled  = 1
+	UserStatusDisabled = 2
+
 	MaxPageSize = 100
 )
 
@@ -132,6 +135,10 @@ func (u User) IsDeleted() bool {
 		return obj.Valid
 	}
 	return true
+}
+
+func (u User) IsDisabled() bool {
+	return u.Status == UserStatusDisabled
 }
 
 type AuditLog struct {

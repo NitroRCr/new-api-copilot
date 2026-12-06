@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -101,6 +102,9 @@ func (s *Server) registerRoutes() {
 
 	s.mux.Handle("GET /api/risk/cases", s.auth(s.handleListRiskCases))
 	s.mux.Handle("POST /api/risk/scan", s.auth(s.handleTriggerRiskScan))
+	s.mux.Handle("POST /api/risk/sync-disabled", s.auth(s.handleSyncDisabledUsers))
+	s.mux.Handle("GET /api/risk/baseline", s.auth(s.handleGetRiskBaseline))
+	s.mux.Handle("POST /api/risk/baseline", s.auth(s.handleUpdateRiskBaseline))
 	s.mux.Handle("POST /api/risk/cases/{id}/action", s.auth(s.handleRiskAction))
 	s.mux.Handle("POST /api/risk/cases/{id}/reevaluate", s.auth(s.handleRiskReevaluate))
 
@@ -314,7 +318,7 @@ func (s *Server) handleListRiskCases(w http.ResponseWriter, r *http.Request) {
 	q := `SELECT user_id, username, display_name, email, normalized_email, github_id, user_created_at,
 		quota_before, used_quota, request_count, phase, rule_score, risk_score, confidence,
 		verdict, status, action_taken, dry_run, reasons_json, features_json, relations_json,
-		whitelisted, reverted, evaluated_at, updated_at
+		llm_raw, llm_status, llm_error, whitelisted, reverted, evaluated_at, updated_at
 		FROM risk_cases`
 	var args []any
 	if statusFilter != "" && statusFilter != "all" {
@@ -339,14 +343,30 @@ func (s *Server) handleListRiskCases(w http.ResponseWriter, r *http.Request) {
 			confidence                                                            float64
 			username, displayName, email, normEmail, githubID                     string
 			verdict, status, actionTaken, reasonsJSON, featuresJSON, relJSON      string
+			llmRaw, llmStatus, llmError                                           string
 		)
 		if err := rows.Scan(
 			&userID, &username, &displayName, &email, &normEmail, &githubID, &userCreatedAt,
 			&quotaBefore, &usedQuota, &reqCount, &phase, &ruleScore, &riskScore, &confidence,
 			&verdict, &status, &actionTaken, &dryRun, &reasonsJSON, &featuresJSON, &relJSON,
-			&whitelisted, &reverted, &evaluatedAt, &updatedAt,
+			&llmRaw, &llmStatus, &llmError, &whitelisted, &reverted, &evaluatedAt, &updatedAt,
 		); err != nil {
 			continue
+		}
+		if llmStatus == "" {
+			if llmRaw != "" {
+				llmStatus = "ok"
+			} else {
+				llmStatus = "unknown"
+			}
+		}
+		llmRawPreview := ""
+		if llmStatus == "failed" && llmRaw != "" {
+			if len(llmRaw) > 2048 {
+				llmRawPreview = llmRaw[:2048] + "..."
+			} else {
+				llmRawPreview = llmRaw
+			}
 		}
 		var reasons []string
 		var features, relations map[string]any
@@ -376,6 +396,9 @@ func (s *Server) handleListRiskCases(w http.ResponseWriter, r *http.Request) {
 			"reasons":          reasons,
 			"features":         features,
 			"relations":        relations,
+			"llm_raw":          llmRawPreview,
+			"llm_status":       llmStatus,
+			"llm_error":        llmError,
 			"whitelisted":      whitelisted == 1,
 			"reverted":         reverted == 1,
 			"evaluated_at":     evaluatedAt,
@@ -388,10 +411,80 @@ func (s *Server) handleListRiskCases(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTriggerRiskScan(w http.ResponseWriter, r *http.Request) {
 	n, err := s.risk.ScanOnce(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"evaluated": n})
+}
+
+func (s *Server) handleSyncDisabledUsers(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		StartPage int `json:"start_page"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	res, err := s.risk.SyncDisabledUsers(r.Context(), req.StartPage)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	actor, _ := s.verifyRequest(r)
+	s.store.RecordAudit("admin:"+actor, "sync_disabled_users", "risk",
+		fmt.Sprintf("synced=%d scanned=%d failed=%d truncated=%v next_page=%d", res.Synced, res.Scanned, res.Failed, res.Truncated, res.NextPage))
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetRiskBaseline(w http.ResponseWriter, _ *http.Request) {
+	id, initialized, err := s.risk.GetBaselineUserID()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"only_new_users":   s.sm.Get().Risk.OnlyNewUsers,
+		"baseline_user_id": id,
+		"initialized":      initialized,
+	})
+}
+
+func (s *Server) handleUpdateRiskBaseline(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode           string `json:"mode"` // latest | set
+		BaselineUserID *int   `json:"baseline_user_id"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	actor, _ := s.verifyRequest(r)
+	var newID int
+	var err error
+	switch req.Mode {
+	case "", "latest":
+		newID, err = s.risk.ResetBaselineToLatest(r.Context())
+	case "set":
+		if req.BaselineUserID == nil {
+			writeErr(w, http.StatusBadRequest, "baseline_user_id is required when mode is 'set'")
+			return
+		}
+		newID = *req.BaselineUserID
+		err = s.risk.SetBaselineUserID(newID)
+	default:
+		writeErr(w, http.StatusBadRequest, "mode must be 'latest' or 'set'")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	s.store.RecordAudit("admin:"+actor, "update_risk_baseline", "risk", fmt.Sprintf("baseline_user_id=%d", newID))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"only_new_users":   s.sm.Get().Risk.OnlyNewUsers,
+		"baseline_user_id": newID,
+		"initialized":      true,
+	})
 }
 
 func (s *Server) handleRiskAction(w http.ResponseWriter, r *http.Request) {
@@ -422,7 +515,7 @@ func (s *Server) handleRiskReevaluate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.risk.EvaluateUserByID(r.Context(), id); err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -470,7 +563,7 @@ func (s *Server) handleListMonitorSnapshots(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleTriggerMonitorCheck(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.monitor.CheckOnce(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -511,7 +604,7 @@ func (s *Server) handleListChannelBalances(w http.ResponseWriter, _ *http.Reques
 func (s *Server) handleTriggerBalanceCheck(w http.ResponseWriter, r *http.Request) {
 	n, err := s.balance.CheckOnce(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"checked": n})
@@ -646,7 +739,8 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		"[TEST] new-api-copilot SMTP 测试邮件",
 		fmt.Sprintf("这是一封来自 new-api-copilot 的测试邮件。\n发送时间：%s", time.Now().Format(time.RFC3339)),
 	); err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		log.Printf("[server] test-smtp failed: %v", err)
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -661,12 +755,12 @@ func (s *Server) handleTestNewAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	client := newapi.NewPinnedClient(cfg)
 	if err := client.PingStatus(r.Context()); err != nil {
-		writeErr(w, http.StatusBadGateway, "Ping /api/status 失败: "+err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, "Ping /api/status 失败: "+err.Error())
 		return
 	}
 	page, err := client.ListUsers(r.Context(), 1, 1, "id", "desc")
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "鉴权访问 /api/user/ 失败: "+err.Error())
+		writeErr(w, http.StatusUnprocessableEntity, "鉴权访问 /api/user/ 失败: "+err.Error())
 		return
 	}
 	// Probe optional/job-required capabilities so operators see missing scopes immediately.

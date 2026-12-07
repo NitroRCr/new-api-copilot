@@ -161,6 +161,15 @@ CREATE TABLE IF NOT EXISTS monitor_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_ms_time ON monitor_snapshots(checked_at DESC);
 
+CREATE TABLE IF NOT EXISTS monitor_pending_errors (
+	request_id TEXT PRIMARY KEY,
+	model_name TEXT NOT NULL DEFAULT '',
+	err_text TEXT NOT NULL DEFAULT '',
+	first_seen_at INTEGER NOT NULL,
+	last_seen_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mpe_last_seen ON monitor_pending_errors(last_seen_at);
+
 CREATE TABLE IF NOT EXISTS alerts (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	category TEXT NOT NULL,

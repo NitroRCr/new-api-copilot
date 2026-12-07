@@ -50,6 +50,22 @@ type SnapshotDetail struct {
 	DegradedMsg  string                  `json:"degraded_msg,omitempty"`
 }
 
+// WindowSummary represents the sliding-window (default 5 minutes) aggregated monitor stats
+// shared by alerting and UI display.
+type WindowSummary struct {
+	WindowSec        int            `json:"window_sec"`
+	SliceCount       int            `json:"slice_count"`
+	FromAt           int64          `json:"from_at"`
+	ToAt             int64          `json:"to_at"`
+	TotalRequests    int            `json:"total_requests"`
+	FailedRequests   int            `json:"failed_requests"`
+	FallbackRequests int            `json:"fallback_requests"`
+	StalledRequests  int            `json:"stalled_requests"`
+	ErrorRate        float64        `json:"error_rate"`
+	P95FRTMs         float64        `json:"p95_frt_ms"`
+	Detail           SnapshotDetail `json:"detail"`
+}
+
 type Snapshot struct {
 	ID               int64          `json:"id"`
 	CheckedAt        int64          `json:"checked_at"`
@@ -67,10 +83,19 @@ type Snapshot struct {
 	Detail           SnapshotDetail `json:"detail"`
 }
 
+type policyEvent struct {
+	Decision struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+		Source string `json:"source"`
+	} `json:"decision"`
+}
+
 type logOther struct {
 	FRT       float64 `json:"frt"`
 	AdminInfo struct {
-		UseChannel []any `json:"use_channel"`
+		UseChannel    []any         `json:"use_channel"`
+		RequestPolicy []policyEvent `json:"request_policy"`
 	} `json:"admin_info"`
 	StreamStatus *struct {
 		Status         string `json:"status"`
@@ -79,6 +104,19 @@ type logOther struct {
 		EndError       string `json:"end_error"`
 	} `json:"stream_status"`
 }
+
+type pendingError struct {
+	RequestID   string
+	ModelName   string
+	ErrText     string
+	FirstSeenAt int64
+	LastSeenAt  int64
+}
+
+// pendingRetryGraceSec is how long an in-flight retry/fallback error waits for a terminal
+// consume or stop log before being promoted to a confirmed failure (covers edge cases such
+// as retry -> getChannel no-available-channel where new-api stops without another error log).
+const pendingRetryGraceSec int64 = 120
 
 func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 	cfg := s.sm.Get().Monitor
@@ -176,7 +214,7 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 		snap.Detail.DegradedMsg = "log slice truncated at 1000 rows; request alerts suppressed for incomplete slice"
 	}
 
-	s.analyzeLogs(consumeLogs, errorLogs, cfg, snap)
+	s.analyzeLogsAt(consumeLogs, errorLogs, cfg, snap, now)
 	if err := s.saveSnapshot(snap); err != nil {
 		return snap, err
 	}
@@ -188,6 +226,70 @@ func (s *Service) CheckOnce(ctx context.Context) (*Snapshot, error) {
 	}
 
 	return snap, nil
+}
+
+// GetWindowSummary returns the current sliding-window (cfg.WindowSec, default 5 minutes)
+// aggregated monitor stats for UI display, matching the alerting window.
+func (s *Service) GetWindowSummary() *WindowSummary {
+	windowSec := 300
+	if s.sm != nil {
+		if ws := s.sm.Get().Monitor.WindowSec; ws > 0 {
+			windowSec = ws
+		}
+	}
+	var anchor int64
+	_ = s.store.DB.QueryRow(`SELECT COALESCE(MAX(checked_at), 0) FROM monitor_snapshots WHERE gateway_ok = 1`).Scan(&anchor)
+	now := time.Now().Unix()
+	if anchor <= 0 {
+		return &WindowSummary{
+			WindowSec: windowSec,
+			FromAt:    now - int64(windowSec),
+			ToAt:      now,
+			Detail: SnapshotDetail{
+				Models:       []ModelStat{},
+				SampleErrors: []string{},
+			},
+		}
+	}
+	// If the latest snapshot is older than the window, still anchor to now so stale stats age out naturally.
+	until := now
+	if anchor > until {
+		until = anchor
+	}
+	since := until - int64(windowSec)
+	agg, degraded, sliceCount := s.aggregateWindowWithMeta(since, until)
+	if agg == nil {
+		return &WindowSummary{
+			WindowSec: windowSec,
+			FromAt:    since,
+			ToAt:      until,
+			Detail: SnapshotDetail{
+				Models:       []ModelStat{},
+				SampleErrors: []string{},
+				Degraded:     true,
+				DegradedMsg:  "window aggregation failed",
+			},
+		}
+	}
+	if degraded {
+		agg.Detail.Degraded = true
+		if agg.Detail.DegradedMsg == "" {
+			agg.Detail.DegradedMsg = "窗口内存在降级或截断切片，统计可能不完整"
+		}
+	}
+	return &WindowSummary{
+		WindowSec:        windowSec,
+		SliceCount:       sliceCount,
+		FromAt:           since,
+		ToAt:             until,
+		TotalRequests:    agg.TotalRequests,
+		FailedRequests:   agg.FailedRequests,
+		FallbackRequests: agg.FallbackRequests,
+		StalledRequests:  agg.StalledRequests,
+		ErrorRate:        agg.ErrorRate,
+		P95FRTMs:         agg.P95FRTMs,
+		Detail:           agg.Detail,
+	}
 }
 
 // nextSliceStart returns last_checked_at+1 for contiguous non-overlapping slices, capped to [now-windowSec, now].
@@ -210,19 +312,26 @@ func (s *Service) nextSliceStart(now, intervalSec, windowSec int64) int64 {
 
 // aggregateWindow combines all saved slices within [since, until] into one sliding-window Snapshot for alerting.
 func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
+	agg, degraded, _ := s.aggregateWindowWithMeta(since, until)
+	return agg, degraded
+}
+
+func (s *Service) aggregateWindowWithMeta(since, until int64) (*Snapshot, bool, int) {
 	rows, err := s.store.DB.Query(`
 		SELECT total_requests, failed_requests, fallback_requests, stalled_requests, p95_frt_ms, detail_json
 		FROM monitor_snapshots
 		WHERE gateway_ok = 1 AND checked_at >= ? AND checked_at <= ?
 		ORDER BY checked_at DESC`, since, until)
 	if err != nil {
-		return nil, true
+		return nil, true, 0
 	}
 	defer rows.Close()
 
 	agg := &Snapshot{CheckedAt: until, GatewayOK: true}
 	modelMap := make(map[string]*ModelStat)
 	degraded := false
+	degradedMsg := ""
+	sliceCount := 0
 
 	for rows.Next() {
 		var total, failed, fb, stalled int
@@ -231,6 +340,7 @@ func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
 		if err := rows.Scan(&total, &failed, &fb, &stalled, &p95, &detailJSON); err != nil {
 			continue
 		}
+		sliceCount++
 		agg.TotalRequests += total
 		agg.FailedRequests += failed
 		agg.FallbackRequests += fb
@@ -242,6 +352,9 @@ func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
 		if json.Unmarshal([]byte(detailJSON), &d) == nil {
 			if d.Degraded {
 				degraded = true
+				if degradedMsg == "" && d.DegradedMsg != "" {
+					degradedMsg = d.DegradedMsg
+				}
 			}
 			for _, m := range d.Models {
 				ms, ok := modelMap[m.Model]
@@ -262,7 +375,7 @@ func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, true
+		return nil, true, 0
 	}
 
 	if agg.TotalRequests > 0 {
@@ -275,8 +388,21 @@ func (s *Service) aggregateWindow(since, until int64) (*Snapshot, bool) {
 		}
 		models = append(models, *ms)
 	}
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].Failed != models[j].Failed {
+			return models[i].Failed > models[j].Failed
+		}
+		if models[i].ErrRate != models[j].ErrRate {
+			return models[i].ErrRate > models[j].ErrRate
+		}
+		return models[i].Total > models[j].Total
+	})
 	agg.Detail.Models = models
-	return agg, degraded
+	if degraded {
+		agg.Detail.Degraded = true
+		agg.Detail.DegradedMsg = degradedMsg
+	}
+	return agg, degraded, sliceCount
 }
 
 func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSettings, snap *Snapshot) (hasCPU, hasMem, hasDisk bool) {
@@ -307,6 +433,10 @@ func (s *Service) collectHardware(ctx context.Context, cfg settings.MonitorSetti
 }
 
 func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.MonitorSettings, snap *Snapshot) {
+	s.analyzeLogsAt(consume, errs, cfg, snap, time.Now().Unix())
+}
+
+func (s *Service) analyzeLogsAt(consume, errs []newapi.UsageLog, cfg settings.MonitorSettings, snap *Snapshot, now int64) {
 	type reqOutcome struct {
 		model    string
 		failed   bool
@@ -317,6 +447,9 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 	}
 
 	byReq := make(map[string]*reqOutcome, len(consume)+len(errs))
+	resolvedReqIDs := make(map[string]struct{}, len(consume)+len(errs))
+	deferredPending := make(map[string]pendingError)
+
 	keyOf := func(l newapi.UsageLog, prefix string) string {
 		if l.RequestID != "" {
 			return l.RequestID
@@ -326,6 +459,9 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 
 	for _, l := range consume {
 		k := keyOf(l, "c")
+		if l.RequestID != "" {
+			resolvedReqIDs[l.RequestID] = struct{}{}
+		}
 		out := &reqOutcome{model: l.ModelName}
 		var other logOther
 		if l.Other != "" {
@@ -371,6 +507,8 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 			continue
 		}
 		k := keyOf(l, "e")
+		errText := fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160))
+
 		if existing, ok := byReq[k]; ok {
 			if !existing.failed {
 				// Consume succeeded for this request_id despite an earlier attempt error; do not
@@ -379,14 +517,72 @@ func (s *Service) analyzeLogs(consume, errs []newapi.UsageLog, cfg settings.Moni
 			}
 			if existing.errText == "" {
 				// Preserve existing terminal stream/stall/frt facts; only enrich error text if missing.
-				existing.errText = fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160))
+				existing.errText = errText
 			}
 			continue
+		}
+
+		// Check new-api's admin_info.request_policy decision on this error log:
+		//   - "retry": new-api is still attempting fallback/retry; defer instead of false-positiving.
+		//   - "stop":  new-api terminated retries; this is a confirmed final failure.
+		//   - "":      no policy metadata (e.g. older new-api or non-relay error); preserve immediate failure
+		//              unless it's explicitly a retry decision.
+		action := lastPolicyAction(l.Other)
+		if action == "retry" {
+			if l.RequestID != "" {
+				ts := l.CreatedAt
+				if ts <= 0 {
+					ts = now
+				}
+				if prev, exists := deferredPending[l.RequestID]; exists {
+					if ts > prev.LastSeenAt {
+						prev.LastSeenAt = ts
+						prev.ErrText = errText
+						if l.ModelName != "" {
+							prev.ModelName = l.ModelName
+						}
+						deferredPending[l.RequestID] = prev
+					}
+				} else {
+					deferredPending[l.RequestID] = pendingError{
+						RequestID:   l.RequestID,
+						ModelName:   l.ModelName,
+						ErrText:     errText,
+						FirstSeenAt: ts,
+						LastSeenAt:  ts,
+					}
+				}
+			}
+			continue
+		}
+
+		// Confirmed terminal failure (action == "stop" or no retry policy metadata).
+		if l.RequestID != "" {
+			resolvedReqIDs[l.RequestID] = struct{}{}
+			delete(deferredPending, l.RequestID)
 		}
 		byReq[k] = &reqOutcome{
 			model:   l.ModelName,
 			failed:  true,
-			errText: fmt.Sprintf("[%s] %s", l.ModelName, truncate(l.Content, 160)),
+			errText: errText,
+		}
+	}
+
+	// Reconcile persisted pending retry errors across slices:
+	// - Remove any request_id that now has a consume log or a terminal stop error.
+	// - Upsert newly seen in-flight retry errors.
+	// - Promote expired pending errors (> pendingRetryGraceSec without resolution) to confirmed failures.
+	if s.store != nil && s.store.DB != nil {
+		expired := s.reconcilePendingErrors(resolvedReqIDs, deferredPending, now)
+		for _, pe := range expired {
+			if _, exists := byReq[pe.RequestID]; exists {
+				continue
+			}
+			byReq[pe.RequestID] = &reqOutcome{
+				model:   pe.ModelName,
+				failed:  true,
+				errText: pe.ErrText,
+			}
 		}
 	}
 
@@ -564,6 +760,63 @@ func distinctChannelCount(channels []any) int {
 		}
 	}
 	return len(seen)
+}
+
+func lastPolicyAction(rawOther string) string {
+	if rawOther == "" {
+		return ""
+	}
+	var other logOther
+	if err := json.Unmarshal([]byte(rawOther), &other); err != nil {
+		return ""
+	}
+	events := other.AdminInfo.RequestPolicy
+	if len(events) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(events[len(events)-1].Decision.Action)
+}
+
+func (s *Service) reconcilePendingErrors(resolved map[string]struct{}, deferred map[string]pendingError, now int64) []pendingError {
+	for reqID := range resolved {
+		_, _ = s.store.DB.Exec(`DELETE FROM monitor_pending_errors WHERE request_id = ?`, reqID)
+	}
+	for _, pe := range deferred {
+		if _, isResolved := resolved[pe.RequestID]; isResolved {
+			continue
+		}
+		_, _ = s.store.DB.Exec(`
+			INSERT INTO monitor_pending_errors(request_id, model_name, err_text, first_seen_at, last_seen_at)
+			VALUES(?, ?, ?, ?, ?)
+			ON CONFLICT(request_id) DO UPDATE SET
+				model_name = CASE WHEN excluded.model_name != '' THEN excluded.model_name ELSE monitor_pending_errors.model_name END,
+				err_text = CASE WHEN excluded.err_text != '' THEN excluded.err_text ELSE monitor_pending_errors.err_text END,
+				last_seen_at = MAX(monitor_pending_errors.last_seen_at, excluded.last_seen_at)`,
+			pe.RequestID, pe.ModelName, pe.ErrText, pe.FirstSeenAt, pe.LastSeenAt,
+		)
+	}
+
+	cutoff := now - pendingRetryGraceSec
+	rows, err := s.store.DB.Query(`
+		SELECT request_id, model_name, err_text, first_seen_at, last_seen_at
+		FROM monitor_pending_errors
+		WHERE last_seen_at <= ?`, cutoff)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var expired []pendingError
+	for rows.Next() {
+		var pe pendingError
+		if rows.Scan(&pe.RequestID, &pe.ModelName, &pe.ErrText, &pe.FirstSeenAt, &pe.LastSeenAt) == nil {
+			expired = append(expired, pe)
+		}
+	}
+	if len(expired) > 0 {
+		_, _ = s.store.DB.Exec(`DELETE FROM monitor_pending_errors WHERE last_seen_at <= ?`, cutoff)
+	}
+	return expired
 }
 
 // Only filter unambiguous end-user billing/prompt errors; never suppress upstream 429 or channel key failures.

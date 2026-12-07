@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api, fmtTime, notify } from '../api'
 
 const loading = ref(true)
 const data = ref<any>(null)
 const alerts = ref<any[]>([])
+
+const windowLabel = computed(() => {
+  const sec = data.value?.window_monitor?.window_sec || 300
+  if (sec % 60 === 0) return `${sec / 60} 分钟`
+  return `${sec} 秒`
+})
 
 async function load() {
   loading.value = true
@@ -65,12 +71,12 @@ onMounted(load)
       </div>
 
       <div class="m3-card-filled">
-        <div class="metric-label">近窗口请求失败率</div>
+        <div class="metric-label">近 {{ windowLabel }} 请求失败率</div>
         <div class="metric-value">
-          {{ data.latest_monitor ? (data.latest_monitor.error_rate * 100).toFixed(1) + '%' : '-' }}
+          {{ data.window_monitor && data.window_monitor.slice_count > 0 ? (data.window_monitor.error_rate * 100).toFixed(1) + '%' : '-' }}
         </div>
         <div class="muted" style="font-size: 12px">
-          总计 {{ data.latest_monitor?.total_requests ?? 0 }} · 失败 {{ data.latest_monitor?.failed_requests ?? 0 }} · 卡死 {{ data.latest_monitor?.stalled_requests ?? 0 }}
+          总计 {{ data.window_monitor?.total_requests ?? 0 }} · 失败 {{ data.window_monitor?.failed_requests ?? 0 }} · 卡死 {{ data.window_monitor?.stalled_requests ?? 0 }}
         </div>
       </div>
 

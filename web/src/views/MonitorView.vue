@@ -3,16 +3,22 @@ import { computed, onMounted, ref } from 'vue'
 import { api, fmtTime, notify } from '../api'
 
 const snapshots = ref<any[]>([])
+const windowSummary = ref<any>(null)
 const loading = ref(false)
 const checking = ref(false)
 
-const latest = computed(() => snapshots.value[0] || null)
+const windowLabel = computed(() => {
+  const sec = windowSummary.value?.window_sec || 300
+  if (sec % 60 === 0) return `${sec / 60} 分钟`
+  return `${sec} 秒`
+})
 
 async function load() {
   loading.value = true
   try {
     const res = await api('/api/monitor/snapshots?limit=40')
     snapshots.value = res.items || []
+    windowSummary.value = res.window || null
   } catch (e: any) {
     notify('加载监控数据失败: ' + e.message)
   } finally {
@@ -48,18 +54,23 @@ onMounted(load)
       </button>
     </div>
 
-    <div v-if="latest" class="grid-2" style="margin-bottom: 16px">
+    <div v-if="windowSummary" class="grid-2" style="margin-bottom: 16px">
       <div class="m3-card">
         <h2 class="m3-card-title">
-          <span>最近窗口按模型统计</span>
-          <span v-if="latest.detail?.degraded" class="m3-chip m3-chip-warn" :title="latest.detail?.degraded_msg">
-            数据降级
+          <span>近 {{ windowLabel }} 滚动窗口按模型统计</span>
+          <span style="display: flex; gap: 6px; align-items: center">
+            <span class="m3-chip" v-if="windowSummary.slice_count > 0">
+              {{ windowSummary.total_requests }} 次 · 失败率 {{ (windowSummary.error_rate * 100).toFixed(1) }}%
+            </span>
+            <span v-if="windowSummary.detail?.degraded" class="m3-chip m3-chip-warn" :title="windowSummary.detail?.degraded_msg">
+              数据降级
+            </span>
           </span>
         </h2>
-        <div v-if="latest.detail?.degraded" class="muted" style="font-size: 12px; margin-bottom: 10px">
-          {{ latest.detail.degraded_msg }}
+        <div v-if="windowSummary.detail?.degraded" class="muted" style="font-size: 12px; margin-bottom: 10px">
+          {{ windowSummary.detail.degraded_msg }}
         </div>
-        <div v-if="!latest.detail?.models?.length" class="empty-state">近窗口暂无请求</div>
+        <div v-if="!windowSummary.detail?.models?.length" class="empty-state">近 {{ windowLabel }} 暂无请求</div>
         <div v-else class="m3-table-wrap">
           <table class="m3-table">
             <thead>
@@ -73,7 +84,7 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="m in latest.detail.models" :key="m.model">
+              <tr v-for="m in windowSummary.detail.models" :key="m.model">
                 <td class="mono">{{ m.model }}</td>
                 <td>{{ m.total }}</td>
                 <td>{{ m.failed }}</td>
@@ -91,10 +102,10 @@ onMounted(load)
       </div>
 
       <div class="m3-card">
-        <h2 class="m3-card-title"><span>代表性错误样本</span></h2>
-        <div v-if="!latest.detail?.sample_errors?.length" class="empty-state">当前窗口无错误样本</div>
+        <h2 class="m3-card-title"><span>近 {{ windowLabel }} 代表性错误样本</span></h2>
+        <div v-if="!windowSummary.detail?.sample_errors?.length" class="empty-state">当前窗口无错误样本</div>
         <ul v-else style="margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px">
-          <li v-for="(err, idx) in latest.detail.sample_errors" :key="idx" class="mono">{{ err }}</li>
+          <li v-for="(err, idx) in windowSummary.detail.sample_errors" :key="idx" class="mono">{{ err }}</li>
         </ul>
       </div>
     </div>

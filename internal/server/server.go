@@ -286,6 +286,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	_ = s.store.DB.QueryRow(`SELECT COUNT(*) FROM alerts WHERE status = 'open'`).Scan(&openAlerts)
 
 	latestSnap := s.queryLatestMonitorSnapshot()
+	windowSummary := s.monitor.GetWindowSummary()
 	channels, err := s.balance.ListSummaries()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -307,6 +308,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"low_channels":      lowChannels,
 		"total_channels":    len(channels),
 		"latest_monitor":    latestSnap,
+		"window_monitor":    windowSummary,
 		"channels":          channels,
 	})
 }
@@ -557,7 +559,10 @@ func (s *Server) handleListMonitorSnapshots(w http.ResponseWriter, r *http.Reque
 		_ = json.Unmarshal([]byte(detailJSON), &snap.Detail)
 		items = append(items, snap)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":  items,
+		"window": s.monitor.GetWindowSummary(),
+	})
 }
 
 func (s *Server) handleTriggerMonitorCheck(w http.ResponseWriter, r *http.Request) {

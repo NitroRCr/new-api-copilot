@@ -596,3 +596,169 @@ func TestDisabledArchiveFailureRetryableAndAdminRejected(t *testing.T) {
 		t.Fatal("expected EvaluateUserByID to reject admin user")
 	}
 }
+
+func TestZeroQuotaAuthFailureDoesNotBlockRetry(t *testing.T) {
+	now := time.Now().Unix()
+	var manageCalls int
+	rejectAuth := true
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/2619":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 2619, "username": "abuser2619", "role": 1, "status": 1,
+					"quota": 250000, "used_quota": 0,
+				},
+			})
+		case "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}},
+			})
+		case "/api/user/manage":
+			manageCalls++
+			if rejectAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"success":false,"message":"unauthorized"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(2619, 'abuser2619', 'review', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First attempt fails with HTTP 401 (e.g. expired PAT): must record "failed", not "unknown".
+	if err := svc.ManualAction(context.Background(), 2619, "zero_quota", "admin:test"); err == nil {
+		t.Fatal("expected first zero_quota to fail on HTTP 401")
+	}
+	var actionStatus string
+	if err := store.DB.QueryRow(`SELECT status FROM risk_actions WHERE user_id = 2619 ORDER BY id DESC LIMIT 1`).Scan(&actionStatus); err != nil {
+		t.Fatal(err)
+	}
+	if actionStatus != "failed" {
+		t.Fatalf("expected HTTP 401 failure to be marked failed, got %q", actionStatus)
+	}
+
+	// 2. Retry after PAT is fixed succeeds without being blocked.
+	rejectAuth = false
+	if err := svc.ManualAction(context.Background(), 2619, "zero_quota", "admin:test"); err != nil {
+		t.Fatalf("expected retry zero_quota to succeed after PAT recovery, got: %v", err)
+	}
+	if manageCalls != 2 {
+		t.Fatalf("expected 2 upstream manage calls, got %d", manageCalls)
+	}
+	var caseStatus string
+	if err := store.DB.QueryRow(`SELECT status FROM risk_cases WHERE user_id = 2619`).Scan(&caseStatus); err != nil {
+		t.Fatal(err)
+	}
+	if caseStatus != "acted" {
+		t.Fatalf("expected risk_cases.status=acted, got %q", caseStatus)
+	}
+}
+
+func TestManualZeroQuotaReconcilesUnknownAction(t *testing.T) {
+	now := time.Now().Unix()
+	userQuota := 250000
+	var manageCalls int
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/2620":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 2620, "username": "stuck2620", "role": 1, "status": 1,
+					"quota": userQuota, "used_quota": 0,
+				},
+			})
+		case "/api/user/2621":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 2621, "username": "stuck2621", "role": 1, "status": 1,
+					"quota": 0, "used_quota": 0,
+				},
+			})
+		case "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}},
+			})
+		case "/api/user/manage":
+			manageCalls++
+			userQuota = 0
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// Case A: legacy stuck "unknown" action when upstream quota is still > 0.
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(2620, 'stuck2620', 'review', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_actions(user_id, username, action_type, actor, status, quota_removed, detail, created_at)
+		VALUES(2620, 'stuck2620', 'manual_zero_quota', 'admin:test', 'unknown', 250000, 'timeout', ?)`, now-30)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.ManualAction(context.Background(), 2620, "zero_quota", "admin:test"); err != nil {
+		t.Fatalf("expected manual zero_quota to reconcile unknown action and succeed, got: %v", err)
+	}
+	if manageCalls != 1 {
+		t.Fatalf("expected 1 manage call for user 2620, got %d", manageCalls)
+	}
+	var oldStatus string
+	if err := store.DB.QueryRow(`SELECT status FROM risk_actions WHERE user_id = 2620 ORDER BY id ASC LIMIT 1`).Scan(&oldStatus); err != nil {
+		t.Fatal(err)
+	}
+	if oldStatus != "failed" {
+		t.Fatalf("expected reconciled prior unknown row to become failed, got %q", oldStatus)
+	}
+
+	// Case B: stuck "unknown" action when upstream quota is already 0 -> promote to committed & acted without re-calling manage.
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, evaluated_at, updated_at)
+		VALUES(2621, 'stuck2621', 'review', 'abuse', 250000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_actions(user_id, username, action_type, actor, status, quota_removed, detail, created_at)
+		VALUES(2621, 'stuck2621', 'manual_zero_quota', 'admin:test', 'unknown', 250000, 'upstream 502', ?)`, now-30)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.ManualAction(context.Background(), 2621, "zero_quota", "admin:test"); err != nil {
+		t.Fatalf("expected reconciliation when quota already 0 to succeed, got: %v", err)
+	}
+	if manageCalls != 1 {
+		t.Fatalf("expected no extra manage call when upstream quota is already 0, got %d", manageCalls)
+	}
+	var caseStatus, actStatus string
+	_ = store.DB.QueryRow(`SELECT status FROM risk_cases WHERE user_id = 2621`).Scan(&caseStatus)
+	_ = store.DB.QueryRow(`SELECT status FROM risk_actions WHERE user_id = 2621 ORDER BY id DESC LIMIT 1`).Scan(&actStatus)
+	if caseStatus != "acted" || actStatus != "committed" {
+		t.Fatalf("expected case=acted action=committed, got case=%q action=%q", caseStatus, actStatus)
+	}
+	// Verify revert still works using the preserved quota_removed=250000.
+	if err := svc.ManualAction(context.Background(), 2621, "revert", "admin:test"); err != nil {
+		t.Fatalf("expected revert after reconciliation to succeed, got: %v", err)
+	}
+}

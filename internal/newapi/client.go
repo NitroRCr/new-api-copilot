@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -363,10 +364,43 @@ type SystemInstance struct {
 	Info       json.RawMessage `json:"info"`
 }
 
+// APIError describes an error from a new-api request where we know whether the
+// upstream server definitely did not apply the requested mutation (DefiniteNoEffect).
+type APIError struct {
+	Method           string
+	Path             string
+	StatusCode       int
+	Body             string
+	DefiniteNoEffect bool
+}
+
+func (e *APIError) Error() string {
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("new-api %s %s returned HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+	}
+	return e.Body
+}
+
+// IsDefiniteNoEffect reports whether err guarantees that the upstream mutation was NOT executed
+// (e.g. client-side validation/config failure, HTTP 4xx such as 401/403 PAT failure, or business rejection success=false).
+// Network errors, timeouts, HTTP 5xx, and response decode errors return false because the server may have committed.
+func IsDefiniteNoEffect(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.DefiniteNoEffect
+	}
+	return false
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) error {
 	cfg := c.connSettings()
 	if cfg.BaseURL == "" || cfg.AdminToken == "" {
-		return fmt.Errorf("new-api connection is not configured")
+		return &APIError{
+			Method:           method,
+			Path:             path,
+			Body:             "new-api connection is not configured",
+			DefiniteNoEffect: true,
+		}
 	}
 
 	fullURL := strings.TrimRight(cfg.BaseURL, "/") + path
@@ -379,7 +413,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		var err error
 		rawBody, err = json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("marshal request: %w", err)
+			return &APIError{
+				Method:           method,
+				Path:             path,
+				Body:             fmt.Sprintf("marshal request: %v", err),
+				DefiniteNoEffect: true,
+			}
 		}
 	}
 
@@ -390,7 +429,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := c.limiter.Wait(ctx); err != nil {
-			return err
+			return &APIError{
+				Method:           method,
+				Path:             path,
+				Body:             err.Error(),
+				DefiniteNoEffect: true,
+			}
 		}
 
 		var reqBody io.Reader
@@ -399,7 +443,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		}
 		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 		if err != nil {
-			return err
+			return &APIError{
+				Method:           method,
+				Path:             path,
+				Body:             err.Error(),
+				DefiniteNoEffect: true,
+			}
 		}
 		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
 		if cfg.AdminUserID > 0 {
@@ -428,11 +477,23 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 				}
 				continue
 			}
-			return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+			return &APIError{
+				Method:           method,
+				Path:             path,
+				StatusCode:       resp.StatusCode,
+				Body:             strings.TrimSpace(string(respBytes)),
+				DefiniteNoEffect: true,
+			}
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("new-api %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+			return &APIError{
+				Method:           method,
+				Path:             path,
+				StatusCode:       resp.StatusCode,
+				Body:             strings.TrimSpace(string(respBytes)),
+				DefiniteNoEffect: resp.StatusCode >= 400 && resp.StatusCode < 500,
+			}
 		}
 		if out != nil {
 			if err := json.Unmarshal(respBytes, out); err != nil {
@@ -661,7 +722,12 @@ func (c *Client) AdjustUserQuota(ctx context.Context, userID int, mode string, v
 		return err
 	}
 	if !env.Success {
-		return fmt.Errorf("adjust user %d quota: %s", userID, env.Message)
+		return &APIError{
+			Method:           http.MethodPost,
+			Path:             "/api/user/manage",
+			Body:             fmt.Sprintf("adjust user %d quota: %s", userID, env.Message),
+			DefiniteNoEffect: true,
+		}
 	}
 	return nil
 }

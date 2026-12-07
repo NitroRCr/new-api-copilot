@@ -779,7 +779,15 @@ func (s *Service) attemptZeroQuota(ctx context.Context, api *newapi.Client, u ne
 	}
 
 	if err := api.AdjustUserQuota(ctx, freshUser.ID, "override", 0); err != nil {
-		// Mark as "unknown" rather than releasing breaker slot because network/timeout errors may still have committed upstream.
+		if newapi.IsDefiniteNoEffect(err) {
+			// Definite upstream rejection (e.g. 401/403 PAT invalid, 4xx, or success=false):
+			// safe to mark failed so the user is not stuck in an ambiguous state and breaker slot is released.
+			if finErr := s.finalizeActionRow(actionID, "failed", 0, err.Error()); finErr != nil {
+				log.Printf("[risk] finalize failed action %d failed: %v", actionID, finErr)
+			}
+			return "review", "failed:" + err.Error()
+		}
+		// Mark as "unknown" rather than releasing breaker slot because network/timeout/5xx errors may still have committed upstream.
 		if finErr := s.finalizeActionRow(actionID, "unknown", freshUser.Quota, err.Error()); finErr != nil {
 			log.Printf("[risk] finalize unknown action %d failed: %v", actionID, finErr)
 		}
@@ -827,6 +835,13 @@ func (s *Service) ManualAction(ctx context.Context, userID int, action, actor st
 		u, err := api.GetUser(ctx, userID)
 		if err != nil {
 			return err
+		}
+		reconciledActed, err := s.reconcileStuckZeroQuotaActions(u, actor, now)
+		if err != nil {
+			return err
+		}
+		if reconciledActed {
+			return nil
 		}
 		resStatus, resAction := s.attemptZeroQuota(ctx, api, u, []string{"manual_risk_action"}, actor, false)
 		if resStatus != "acted" {
@@ -908,6 +923,99 @@ func (s *Service) ManualAction(ctx context.Context, userID int, action, actor st
 	default:
 		return fmt.Errorf("unknown action: %s", action)
 	}
+}
+
+// reconcileStuckZeroQuotaActions resolves prior ambiguous ("unknown") or stale ("pending" > 2m)
+// zero-quota actions for a user when an admin explicitly retries manual zero_quota.
+//   - If upstream quota is already <= 0, the latest stuck action is promoted to "committed" and
+//     the risk case is marked "acted" (preserving quota_removed so revert remains possible).
+//   - If upstream quota is still > 0, the stuck actions are marked "failed" so the retry can proceed.
+func (s *Service) reconcileStuckZeroQuotaActions(u newapi.User, actor string, now int64) (bool, error) {
+	const stalePendingThresholdSec = 120
+
+	tx, err := s.store.DB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`
+		SELECT id, action_type, quota_removed FROM risk_actions
+		WHERE user_id = ?
+		  AND action_type IN ('auto_zero_quota', 'manual_zero_quota')
+		  AND (status = 'unknown' OR (status = 'pending' AND created_at <= ?))
+		ORDER BY id DESC`,
+		u.ID, now-stalePendingThresholdSec,
+	)
+	if err != nil {
+		return false, err
+	}
+	type stuckRow struct {
+		id           int64
+		actionType   string
+		quotaRemoved int
+	}
+	var stuck []stuckRow
+	for rows.Next() {
+		var r stuckRow
+		if err := rows.Scan(&r.id, &r.actionType, &r.quotaRemoved); err != nil {
+			rows.Close()
+			return false, err
+		}
+		stuck = append(stuck, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(stuck) == 0 {
+		return false, nil
+	}
+
+	if u.Quota <= 0 {
+		latest := stuck[0]
+		if _, err := tx.Exec(
+			`UPDATE risk_actions SET status = 'committed', detail = CASE WHEN detail = '' THEN 'reconciled: upstream quota already 0' ELSE detail || ' | reconciled: upstream quota already 0' END WHERE id = ?`,
+			latest.id,
+		); err != nil {
+			return false, err
+		}
+		for _, older := range stuck[1:] {
+			if _, err := tx.Exec(
+				`UPDATE risk_actions SET status = 'failed', quota_removed = 0, detail = CASE WHEN detail = '' THEN 'superseded by reconciled action' ELSE detail || ' | superseded by reconciled action' END WHERE id = ?`,
+				older.id,
+			); err != nil {
+				return false, err
+			}
+		}
+		if _, err := tx.Exec(
+			`UPDATE risk_cases SET status='acted', verdict='abuse', action_taken=?, quota_before=?, reverted=0, updated_at=? WHERE user_id=? AND whitelisted=0`,
+			latest.actionType, latest.quotaRemoved, now, u.ID,
+		); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		s.store.RecordAudit(actor, "reconcile_zero_quota_committed", fmt.Sprintf("user:%d", u.ID),
+			fmt.Sprintf("username=%s quota_removed=%d action_id=%d", u.Username, latest.quotaRemoved, latest.id))
+		return true, nil
+	}
+
+	for _, r := range stuck {
+		if _, err := tx.Exec(
+			`UPDATE risk_actions SET status = 'failed', quota_removed = 0, detail = CASE WHEN detail = '' THEN 'reconciled: quota still > 0' ELSE detail || ' | reconciled: quota still > 0' END WHERE id = ?`,
+			r.id,
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.store.RecordAudit(actor, "reconcile_zero_quota_failed", fmt.Sprintf("user:%d", u.ID),
+		fmt.Sprintf("username=%s cleared_actions=%d current_quota=%d", u.Username, len(stuck), u.Quota))
+	return false, nil
 }
 
 // claimRevertAction transitions reverted 0 -> 3 (in-progress) inside one SQLite transaction.

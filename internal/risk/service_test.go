@@ -357,10 +357,20 @@ func TestSyncDisabledUsersFeedsRelationsAndBlocksRevert(t *testing.T) {
 		t.Fatal("expected revert to fail for upstream_disabled case")
 	}
 
-	// New user sharing IP 203.0.113.9 should detect user 20 in SharedIPAbuse.
-	rel := svc.findRelations(22, Features{IPs: []string{"203.0.113.9"}, Subnets: []string{"203.0.113.0/24"}})
+	// New user sharing IP 203.0.113.9 and normalized email should detect user 20 in both SharedIPAbuse and SharedNormEmailAbuse.
+	rel := svc.findRelations(22, Features{
+		NormalizedEmail: "abuse@example.com",
+		IPs:             []string{"203.0.113.9"},
+		Subnets:         []string{"203.0.113.0/24"},
+	})
 	if len(rel.SharedIPAbuse) != 1 || rel.SharedIPAbuse[0] != 20 {
 		t.Fatalf("expected SharedIPAbuse=[20], got %+v", rel.SharedIPAbuse)
+	}
+	if len(rel.SharedNormEmailUsers) != 1 || rel.SharedNormEmailUsers[0] != 20 {
+		t.Fatalf("expected SharedNormEmailUsers=[20], got %+v", rel.SharedNormEmailUsers)
+	}
+	if len(rel.SharedNormEmailAbuse) != 1 || rel.SharedNormEmailAbuse[0] != 20 {
+		t.Fatalf("expected SharedNormEmailAbuse=[20], got %+v", rel.SharedNormEmailAbuse)
 	}
 }
 

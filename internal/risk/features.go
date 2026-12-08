@@ -63,6 +63,7 @@ type Relations struct {
 	SharedSubnetUsers    []int `json:"shared_subnet_users"`
 	SharedSubnetAbuse    []int `json:"shared_subnet_abuse"`
 	SharedNormEmailUsers []int `json:"shared_norm_email_users"`
+	SharedNormEmailAbuse []int `json:"shared_norm_email_abuse"`
 	SharedUAUsers        []int `json:"shared_ua_users"`
 	SharedUAAbuse        []int `json:"shared_ua_abuse"`
 }
@@ -369,7 +370,10 @@ func ScoreRules(f *Features, rel Relations) int {
 			signals = append(signals, "github_empty_profile")
 		}
 	}
-	if len(rel.SharedNormEmailUsers) > 0 {
+	if len(rel.SharedNormEmailAbuse) > 0 {
+		score += 65
+		signals = append(signals, fmt.Sprintf("same_normalized_email_with_abuse:%d", len(rel.SharedNormEmailAbuse)))
+	} else if len(rel.SharedNormEmailUsers) > 0 {
 		score += 50
 		signals = append(signals, fmt.Sprintf("same_normalized_email:%d", len(rel.SharedNormEmailUsers)))
 	}

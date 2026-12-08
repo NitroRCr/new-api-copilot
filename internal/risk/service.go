@@ -1187,7 +1187,7 @@ func (s *Service) indexFeatures(userID int, f Features) {
 
 func (s *Service) findRelations(userID int, f Features) Relations {
 	rel := Relations{}
-	rel.SharedNormEmailUsers, _ = s.queryRelated(userID, "norm_email", []string{f.NormalizedEmail})
+	rel.SharedNormEmailUsers, rel.SharedNormEmailAbuse = s.queryRelated(userID, "norm_email", []string{f.NormalizedEmail})
 	rel.SharedIPUsers, rel.SharedIPAbuse = s.queryRelated(userID, "ip", f.IPs)
 	rel.SharedSubnetUsers, rel.SharedSubnetAbuse = s.queryRelated(userID, "subnet", f.Subnets)
 	rel.SharedUAUsers, rel.SharedUAAbuse = s.queryRelated(userID, "ua", f.UserAgents)

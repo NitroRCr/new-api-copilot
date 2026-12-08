@@ -762,3 +762,89 @@ func TestManualZeroQuotaReconcilesUnknownAction(t *testing.T) {
 		t.Fatalf("expected revert after reconciliation to succeed, got: %v", err)
 	}
 }
+
+func TestManualZeroQuotaWhenAlreadyZeroMarksAbuseAndAllowsRevert(t *testing.T) {
+	now := time.Now().Unix()
+	var manageCalls int
+
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/2701":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 2701, "username": "usedup", "role": 1, "quota": 0, "used_quota": 250000,
+				},
+			})
+		case "/api/user/2702":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id": 2702, "username": "adminzero", "role": 10, "quota": 0, "used_quota": 0,
+				},
+			})
+		case "/api/user/manage":
+			manageCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	_, err := store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, used_quota, evaluated_at, updated_at)
+		VALUES(2701, 'usedup', 'review', 'suspicious', 250000, 10000, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(`
+		INSERT INTO risk_cases(user_id, username, status, verdict, quota_before, used_quota, evaluated_at, updated_at)
+		VALUES(2702, 'adminzero', 'review', 'suspicious', 0, 0, ?, ?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin user must still be blocked even if quota is 0.
+	if err := svc.ManualAction(context.Background(), 2702, "zero_quota", "admin:test"); err == nil {
+		t.Fatal("expected admin user with 0 quota to remain blocked")
+	}
+
+	// Normal review user who exhausted quota: no upstream quota override, marked acted + abuse.
+	if err := svc.ManualAction(context.Background(), 2701, "zero_quota", "admin:test"); err != nil {
+		t.Fatalf("expected manual zero_quota when quota already 0 to succeed, got: %v", err)
+	}
+	if manageCalls != 0 {
+		t.Fatalf("expected 0 upstream manage calls when quota already 0, got %d", manageCalls)
+	}
+
+	var status, verdict, actionTaken string
+	var quotaBefore, usedQuota int
+	if err := store.DB.QueryRow(
+		`SELECT status, verdict, action_taken, quota_before, used_quota FROM risk_cases WHERE user_id = 2701`,
+	).Scan(&status, &verdict, &actionTaken, &quotaBefore, &usedQuota); err != nil {
+		t.Fatal(err)
+	}
+	if status != "acted" || verdict != "abuse" || actionTaken != "manual_mark_abuse_zero_quota" {
+		t.Fatalf("unexpected case state: status=%q verdict=%q action_taken=%q", status, verdict, actionTaken)
+	}
+	if quotaBefore != 0 || usedQuota != 250000 {
+		t.Fatalf("unexpected quota snapshot: quota_before=%d used_quota=%d", quotaBefore, usedQuota)
+	}
+
+	// Revert should also work cleanly without calling upstream (quota_removed=0) and whitelist the user.
+	if err := svc.ManualAction(context.Background(), 2701, "revert", "admin:test"); err != nil {
+		t.Fatalf("expected revert on 0-quota acted case to succeed, got: %v", err)
+	}
+	if manageCalls != 0 {
+		t.Fatalf("expected 0 upstream manage calls during 0-quota revert, got %d", manageCalls)
+	}
+	var wl, reverted int
+	if err := store.DB.QueryRow(
+		`SELECT status, verdict, whitelisted, reverted FROM risk_cases WHERE user_id = 2701`,
+	).Scan(&status, &verdict, &wl, &reverted); err != nil {
+		t.Fatal(err)
+	}
+	if status != "dismissed" || verdict != "clean" || wl != 1 || reverted != 1 {
+		t.Fatalf("unexpected reverted case state: status=%q verdict=%q wl=%d reverted=%d", status, verdict, wl, reverted)
+	}
+}

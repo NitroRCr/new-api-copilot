@@ -843,6 +843,36 @@ func (s *Service) ManualAction(ctx context.Context, userID int, action, actor st
 		if reconciledActed {
 			return nil
 		}
+		if u.Quota <= 0 {
+			if u.IsDeleted() {
+				return fmt.Errorf("zero quota not executed: blocked:user_deleted")
+			}
+			if u.Role >= 10 {
+				return fmt.Errorf("zero quota not executed: blocked:admin_role")
+			}
+			actionID, _, err := s.reserveActionSlot(u.ID, u.Username, "manual_zero_quota", actor, 0, 0, false)
+			if err != nil {
+				return fmt.Errorf("zero quota not executed: blocked:%s", err.Error())
+			}
+			if finErr := s.finalizeActionRow(actionID, "committed", 0, "manual_risk_action: already_zero_quota"); finErr != nil {
+				log.Printf("[risk] finalize committed zero-quota-noop action %d failed: %v", actionID, finErr)
+			}
+			if s.sm.Get().Risk.UpdateRemark {
+				if err := api.UpdateUserRemark(ctx, u.ID, "[copilot-risk] manual_risk_action"); err != nil {
+					log.Printf("[risk] update remark failed for user %d: %v", u.ID, err)
+				}
+			}
+			_, err = s.store.DB.Exec(
+				`UPDATE risk_cases SET status='acted', verdict='abuse', action_taken='manual_mark_abuse_zero_quota', quota_before=?, used_quota=?, reverted=0, updated_at=? WHERE user_id=? AND whitelisted=0`,
+				u.Quota, u.UsedQuota, now, userID,
+			)
+			if err != nil {
+				return err
+			}
+			s.store.RecordAudit(actor, "manual_mark_abuse_zero_quota", fmt.Sprintf("user:%d", u.ID),
+				fmt.Sprintf("username=%s quota_removed=0 action_id=%d", u.Username, actionID))
+			return nil
+		}
 		resStatus, resAction := s.attemptZeroQuota(ctx, api, u, []string{"manual_risk_action"}, actor, false)
 		if resStatus != "acted" {
 			return fmt.Errorf("zero quota not executed: %s", resAction)

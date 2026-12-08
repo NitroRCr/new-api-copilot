@@ -1144,6 +1144,9 @@ func indexFeaturesTx(tx *sql.Tx, userID int, f Features, now int64) error {
 	if err := insert("norm_email", f.NormalizedEmail); err != nil {
 		return err
 	}
+	if err := insert("email_domain", f.EmailDomain); err != nil {
+		return err
+	}
 	for _, ip := range f.IPs {
 		if err := insert("ip", ip); err != nil {
 			return err
@@ -1174,6 +1177,7 @@ func (s *Service) indexFeatures(userID int, f Features) {
 		)
 	}
 	insert("norm_email", f.NormalizedEmail)
+	insert("email_domain", f.EmailDomain)
 	for _, ip := range f.IPs {
 		insert("ip", ip)
 	}
@@ -1188,10 +1192,38 @@ func (s *Service) indexFeatures(userID int, f Features) {
 func (s *Service) findRelations(userID int, f Features) Relations {
 	rel := Relations{}
 	rel.SharedNormEmailUsers, rel.SharedNormEmailAbuse = s.queryRelated(userID, "norm_email", []string{f.NormalizedEmail})
+	rel.SharedEmailDomainAbuse = s.queryRelatedAbuse(userID, "email_domain", f.EmailDomain, 20)
 	rel.SharedIPUsers, rel.SharedIPAbuse = s.queryRelated(userID, "ip", f.IPs)
 	rel.SharedSubnetUsers, rel.SharedSubnetAbuse = s.queryRelated(userID, "subnet", f.Subnets)
 	rel.SharedUAUsers, rel.SharedUAAbuse = s.queryRelated(userID, "ua", f.UserAgents)
 	return rel
+}
+
+func (s *Service) queryRelatedAbuse(userID int, featureType, value string, limit int) []int {
+	if value == "" || limit <= 0 {
+		return nil
+	}
+	rows, err := s.store.DB.Query(`
+		SELECT idx.user_id
+		FROM risk_feature_index idx
+		INNER JOIN risk_cases rc ON rc.user_id = idx.user_id
+		WHERE idx.feature_type = ? AND idx.feature_value = ? AND idx.user_id != ?
+		  AND rc.verdict = 'abuse'
+		ORDER BY idx.created_at DESC, idx.user_id DESC
+		LIMIT ?`, featureType, value, userID, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var abuseIDs []int
+	for rows.Next() {
+		var uid int
+		if rows.Scan(&uid) == nil {
+			abuseIDs = append(abuseIDs, uid)
+		}
+	}
+	return abuseIDs
 }
 
 func (s *Service) queryRelated(userID int, featureType string, values []string) (allIDs []int, abuseIDs []int) {

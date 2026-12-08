@@ -303,6 +303,7 @@ onMounted(() => {
           <h4 style="margin: 16px 0 8px">关联图谱</h4>
           <div class="mono" style="font-size: 12px; line-height: 1.8">
             <div>同归一化邮箱用户：{{ JSON.stringify(selected.relations?.shared_norm_email_users || []) }}（滥用：{{ JSON.stringify(selected.relations?.shared_norm_email_abuse || []) }}）</div>
+            <div>同邮箱后缀滥用用户：{{ JSON.stringify(selected.relations?.shared_email_domain_abuse || []) }}</div>
             <div>同 IP 用户：{{ JSON.stringify(selected.relations?.shared_ip_users || []) }}（滥用：{{ JSON.stringify(selected.relations?.shared_ip_abuse || []) }}）</div>
             <div>同网段用户：{{ JSON.stringify(selected.relations?.shared_subnet_users || []) }}（滥用：{{ JSON.stringify(selected.relations?.shared_subnet_abuse || []) }}）</div>
             <div>同 UA 滥用用户：{{ JSON.stringify(selected.relations?.shared_ua_abuse || []) }}</div>

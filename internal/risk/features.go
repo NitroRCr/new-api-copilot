@@ -58,14 +58,15 @@ type Features struct {
 }
 
 type Relations struct {
-	SharedIPUsers        []int `json:"shared_ip_users"`
-	SharedIPAbuse        []int `json:"shared_ip_abuse"`
-	SharedSubnetUsers    []int `json:"shared_subnet_users"`
-	SharedSubnetAbuse    []int `json:"shared_subnet_abuse"`
-	SharedNormEmailUsers []int `json:"shared_norm_email_users"`
-	SharedNormEmailAbuse []int `json:"shared_norm_email_abuse"`
-	SharedUAUsers        []int `json:"shared_ua_users"`
-	SharedUAAbuse        []int `json:"shared_ua_abuse"`
+	SharedIPUsers          []int `json:"shared_ip_users"`
+	SharedIPAbuse          []int `json:"shared_ip_abuse"`
+	SharedSubnetUsers      []int `json:"shared_subnet_users"`
+	SharedSubnetAbuse      []int `json:"shared_subnet_abuse"`
+	SharedNormEmailUsers   []int `json:"shared_norm_email_users"`
+	SharedNormEmailAbuse   []int `json:"shared_norm_email_abuse"`
+	SharedEmailDomainAbuse []int `json:"shared_email_domain_abuse"`
+	SharedUAUsers          []int `json:"shared_ua_users"`
+	SharedUAAbuse          []int `json:"shared_ua_abuse"`
 }
 
 func NormalizeEmail(raw string) (normalized, domain string, hasAlias bool, gmailDots int) {

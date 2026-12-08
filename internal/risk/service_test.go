@@ -357,8 +357,9 @@ func TestSyncDisabledUsersFeedsRelationsAndBlocksRevert(t *testing.T) {
 		t.Fatal("expected revert to fail for upstream_disabled case")
 	}
 
-	// New user sharing IP 203.0.113.9 and normalized email should detect user 20 in both SharedIPAbuse and SharedNormEmailAbuse.
+	// New user sharing IP 203.0.113.9, normalized email, and email domain should detect user 20 in abuse relations.
 	rel := svc.findRelations(22, Features{
+		EmailDomain:     "example.com",
 		NormalizedEmail: "abuse@example.com",
 		IPs:             []string{"203.0.113.9"},
 		Subnets:         []string{"203.0.113.0/24"},
@@ -371,6 +372,68 @@ func TestSyncDisabledUsersFeedsRelationsAndBlocksRevert(t *testing.T) {
 	}
 	if len(rel.SharedNormEmailAbuse) != 1 || rel.SharedNormEmailAbuse[0] != 20 {
 		t.Fatalf("expected SharedNormEmailAbuse=[20], got %+v", rel.SharedNormEmailAbuse)
+	}
+	if len(rel.SharedEmailDomainAbuse) != 1 || rel.SharedEmailDomainAbuse[0] != 20 {
+		t.Fatalf("expected SharedEmailDomainAbuse=[20], got %+v", rel.SharedEmailDomainAbuse)
+	}
+}
+
+func TestSharedEmailDomainAbuseTruncatedAndRuleScoreUnchanged(t *testing.T) {
+	now := time.Now().Unix()
+	svc, store, _ := setupRiskTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+
+	// Seed 25 abuse users and 5 clean users under the same custom domain.
+	for i := 1; i <= 25; i++ {
+		_, err := store.DB.Exec(`
+			INSERT INTO risk_cases(user_id, username, email, normalized_email, status, verdict, evaluated_at, updated_at)
+			VALUES(?, ?, ?, ?, 'acted', 'abuse', ?, ?)`,
+			100+i, "abuser", "u@sketchy-domain.xyz", "u@sketchy-domain.xyz", now+int64(i), now+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.DB.Exec(`
+			INSERT INTO risk_feature_index(user_id, feature_type, feature_value, created_at)
+			VALUES(?, 'email_domain', 'sketchy-domain.xyz', ?)`,
+			100+i, now+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 5; i++ {
+		_, err := store.DB.Exec(`
+			INSERT INTO risk_cases(user_id, username, email, normalized_email, status, verdict, evaluated_at, updated_at)
+			VALUES(?, ?, ?, ?, 'clean', 'clean', ?, ?)`,
+			200+i, "cleanuser", "c@sketchy-domain.xyz", "c@sketchy-domain.xyz", now+int64(i), now+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.DB.Exec(`
+			INSERT INTO risk_feature_index(user_id, feature_type, feature_value, created_at)
+			VALUES(?, 'email_domain', 'sketchy-domain.xyz', ?)`,
+			200+i, now+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f := Features{
+		EmailDomain:     "sketchy-domain.xyz",
+		NormalizedEmail: "brandnew@sketchy-domain.xyz",
+	}
+	rel := svc.findRelations(999, f)
+	if len(rel.SharedEmailDomainAbuse) != 20 {
+		t.Fatalf("expected SharedEmailDomainAbuse to be truncated to 20, got %d", len(rel.SharedEmailDomainAbuse))
+	}
+	for _, uid := range rel.SharedEmailDomainAbuse {
+		if uid >= 200 {
+			t.Fatalf("expected only abuse users in SharedEmailDomainAbuse, got clean user %d", uid)
+		}
+	}
+	// Rule score should not add points for SharedEmailDomainAbuse (left to LLM).
+	if score := ScoreRules(&f, rel); score != 0 {
+		t.Fatalf("expected rule_score=0 for email domain relation alone, got %d (signals=%v)", score, f.RuleSignals)
 	}
 }
 

@@ -217,6 +217,21 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
 			return err
 		}
 	}
+
+	// Idempotent backfill of email_domain index from existing risk_cases.
+	if _, err := s.DB.Exec(`
+		INSERT OR IGNORE INTO risk_feature_index(user_id, feature_type, feature_value, created_at)
+		SELECT
+			user_id,
+			'email_domain',
+			LOWER(SUBSTR(normalized_email, INSTR(normalized_email, '@') + 1)),
+			CASE WHEN updated_at > 0 THEN updated_at ELSE evaluated_at END
+		FROM risk_cases
+		WHERE INSTR(normalized_email, '@') > 0
+		  AND LENGTH(SUBSTR(normalized_email, INSTR(normalized_email, '@') + 1)) > 0
+	`); err != nil {
+		return err
+	}
 	return nil
 }
 
